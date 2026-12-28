@@ -120,6 +120,17 @@ impl PreparedPrompt {
         source.wire = None;
         source
     }
+    pub(crate) fn without_suffix(&self) -> Self {
+        let mut prompt = self.without_wire();
+        prompt.suffix = Arc::default();
+        prompt.rebuild_recipes();
+        prompt
+    }
+    pub(crate) fn with_suffix_from(mut self, original: &Self) -> Self {
+        self.suffix = original.suffix.clone();
+        self.rebuild_recipes();
+        self
+    }
     pub async fn promote(
         &self,
         peak: usize,
@@ -210,7 +221,7 @@ impl PreparedPrompt {
         if adapters == 0 {
             return 0;
         }
-        // The source template and one attempt/fit view can coexist.
+        // The source template and its fit views can coexist; they share the bindings.
         2 * adapters
             + usize::from(checkpoint) * OwnedOverlay::checkpoint_metadata_bytes()
             + suffixes * OwnedOverlay::user_metadata_bytes()

@@ -35,6 +35,11 @@ pub fn summary_budget(context: Option<&maka_agent_facts::context::ModelRequestCo
         .min(total.saturating_sub(reserve))
 }
 
+/// The estimate assumes three bytes per token; dense text can be nearer two, so excerpts start at two.
+pub(crate) fn excerpt_bytes(tokens: u64, system_tokens: u64) -> u64 {
+    tokens.saturating_sub(system_tokens).saturating_mul(2)
+}
+
 /// Overflow recovery scans a fixed view once while retaining only bounded excerpts.
 /// File bytes remain native media and are never copied into textual JSON excerpts.
 pub async fn fit_prepared_summary(
@@ -43,13 +48,32 @@ pub async fn fit_prepared_summary(
     language: Language,
     cancellation: &tokio_util::sync::CancellationToken,
 ) -> Result<crate::prepared_prompt::PreparedPrompt, crate::RunError> {
-    if prompt.breakdown().estimated_tokens() <= tokens {
+    let total = prompt.breakdown().estimated_tokens();
+    if total <= tokens {
         return Ok(prompt.clone());
     }
-    if prompt.is_generated() {
-        return fit_generated_summary(prompt, tokens, language, cancellation).await;
+    let conversation = prompt.without_suffix();
+    let instruction_tokens = total.saturating_sub(conversation.breakdown().estimated_tokens());
+    let fitted = fit_conversation(
+        &conversation,
+        tokens.saturating_sub(instruction_tokens),
+        language,
+        cancellation,
+    )
+    .await?;
+    Ok(fitted.with_suffix_from(prompt))
+}
+
+async fn fit_conversation(
+    conversation: &crate::prepared_prompt::PreparedPrompt,
+    tokens: u64,
+    language: Language,
+    cancellation: &tokio_util::sync::CancellationToken,
+) -> Result<crate::prepared_prompt::PreparedPrompt, crate::RunError> {
+    if conversation.is_generated() {
+        return fit_generated_summary(conversation, tokens, language, cancellation).await;
     }
-    crate::history::source_summary::fit(prompt, tokens, language, cancellation)
+    crate::history::source_summary::fit(conversation, tokens, language, cancellation)
         .await
         .map_err(|error| match error {
             crate::history::source_summary::FitError::Run(error) => error,
@@ -180,7 +204,8 @@ async fn fit_generated_summary(
     let recent = String::from_utf8_lossy(&excerpts.recent).into_owned();
     let tail = String::from_utf8_lossy(&excerpts.tail.into_iter().collect::<Vec<_>>()).into_owned();
     let notice = maka_agent_facts::i18n::summary::excerpt_notice(language);
-    let mut text_bytes = max_bytes.saturating_sub(estimate(&system).saturating_mul(3) as usize);
+    let mut text_bytes =
+        usize::try_from(excerpt_bytes(tokens, estimate(&system))).unwrap_or(usize::MAX);
     loop {
         let omission = if omitted == 0 {
             notice.to_owned()
@@ -204,11 +229,13 @@ async fn fit_generated_summary(
         };
         let earlier_label = maka_agent_facts::i18n::summary::earlier_heading(language);
         let recent_label = maka_agent_facts::i18n::summary::recent_heading(language);
+        let recent_bytes = recent.len().min(text_bytes / 3);
+        let end_bytes = (text_bytes - recent_bytes) / 2;
         let mut content = vec![ContentPart::text(format!(
             "{omission}\n{earlier_label}\n{}\n{recent_label}\n{}\n{}",
-            excerpt(&head, text_bytes / 3, language),
-            excerpt(&recent, text_bytes / 3, language),
-            excerpt(&tail, text_bytes / 3, language)
+            excerpt(&head, end_bytes, language),
+            excerpt(&recent, recent_bytes, language),
+            excerpt(&tail, end_bytes, language)
         ))];
         for (label, file) in &files {
             content.push(ContentPart::text(label));
