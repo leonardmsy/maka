@@ -101,8 +101,7 @@ enum Item {
         id: String,
         #[serde(default)]
         summary: Vec<Text>,
-        #[serde(default)]
-        content: Vec<Text>,
+        content: Option<Vec<Text>>,
         encrypted_content: Option<String>,
     },
     #[serde(rename = "function_call")]
@@ -873,7 +872,9 @@ impl Decoder {
                     return Ok(());
                 }
                 let (parts, carrier) = match self.reasoning {
-                    ReasoningMode::PlaintextContent => (content, "reasoning_text"),
+                    ReasoningMode::PlaintextContent => {
+                        (content.unwrap_or_default(), "reasoning_text")
+                    }
                     ReasoningMode::Encrypted | ReasoningMode::PlaintextSummary => {
                         (summary, "summary_text")
                     }
@@ -1525,6 +1526,23 @@ mod tests {
             })
             .unwrap();
         assert_eq!(replayed, original);
+    }
+
+    #[test]
+    fn null_reasoning_content_opens_a_reasoning_item() {
+        let events = Decoder::new(ReasoningMode::Encrypted, None)
+            .push(json!({"type":"response.output_item.added","item":{
+                "type":"reasoning","id":"r","summary":[],"content":null,
+                "encrypted_content":null,"status":"in_progress"
+            }}))
+            .unwrap();
+        assert!(matches!(
+            events.as_slice(),
+            [OutputEvent::PartStarted {
+                kind: TextKind::Reasoning,
+                ..
+            }]
+        ));
     }
 
     fn function(id: &str, call_id: &str) -> Value {
