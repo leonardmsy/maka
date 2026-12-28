@@ -752,6 +752,24 @@ impl NativeDriver {
         Ok(advertised)
     }
 
+    fn refuse_unadvertised(&self, view: &RunView, tool: &Tool) -> ToolRejection {
+        let name = tool.call.name.as_str();
+        let Some(catalog) = view
+            .attempts
+            .get(&tool.key.attempt)
+            .and_then(|attempt| self.installed_step_tools(attempt.step))
+            .filter(|catalog| catalog.contains(name))
+        else {
+            return ToolRejection::Unavailable;
+        };
+        match self.run_cells() {
+            Some(cells) if !catalog.is_direct_only(name) => {
+                cells.coordinator.refuse_direct_call(name)
+            }
+            _ => maka_tools::availability::not_loaded(name),
+        }
+    }
+
     async fn prepare_tool(
         &self,
         view: &RunView,
@@ -1301,7 +1319,7 @@ impl DriverPorts for NativeDriver {
             if !self.advertised_tool(view, tool).await? {
                 return Ok(PreparedDecision {
                     decision: ToolDecision::Rejected {
-                        rejection: ToolRejection::Unavailable,
+                        rejection: self.refuse_unadvertised(view, tool),
                         display: Default::default(),
                     },
                     contents: vec![],

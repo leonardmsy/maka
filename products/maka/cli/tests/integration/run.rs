@@ -107,6 +107,16 @@ impl TestEnv {
     }
 
     pub(super) fn init_root(&mut self, name: &str, base_url: &str, sandbox_mode: &str) -> PathBuf {
+        self.init_root_with(name, base_url, sandbox_mode, json!({}))
+    }
+
+    fn init_root_with(
+        &mut self,
+        name: &str,
+        base_url: &str,
+        sandbox_mode: &str,
+        model_overrides: Value,
+    ) -> PathBuf {
         let root = self.base_dir().join(name);
         self.roots.push(root.clone());
         let settings = serde_json::to_vec(&json!({
@@ -119,6 +129,7 @@ impl TestEnv {
                 "apiKey": "sk-test-run-key",
                 "enabled": true,
                 "enabledModelIds": ["test-model"],
+                "modelOverrides": { "test-model": model_overrides },
             }],
             "defaultTarget": { "slug": "test-gateway", "modelId": "test-model" }
         }))
@@ -570,6 +581,84 @@ async fn run_continues_a_session_started_without_waiting() {
     let mut wait_again = session_command(&env, &root, session);
     wait_again.arg("--wait");
     assert_eq!(text_stdout(&run_cli(wait_again, None).await), second);
+
+    wait_for_root_released(&root, Duration::from_secs(10)).await;
+}
+
+fn call_tool(name: &str, input: Value) -> TurnPlan {
+    TurnPlan::new()
+        .push_tool_call(format!("call_{name}"), name, input)
+        .with_usage(Usage::new(100, 20))
+        .finish(FinishReason::ToolCalls)
+}
+
+async fn run_in_workspace(env: &TestEnv, root: &Path, prompt: &str) -> Output {
+    let mut cmd = env.maka_command();
+    cmd.args(["run", "--root"])
+        .arg(root)
+        .arg("--workspace")
+        .arg(&env.workspace)
+        .arg(prompt);
+    run_cli(cmd, None).await
+}
+
+fn say(text: &str) -> TurnPlan {
+    TurnPlan::new()
+        .push_text(text)
+        .with_usage(Usage::new(100, 20))
+        .finish(FinishReason::Stop)
+}
+
+#[tokio::test]
+async fn run_tells_the_model_to_call_a_nested_tool_inside_exec() {
+    let mock = start_mock_ai(
+        |req, _| match req.last_tool_result().map(|m| m.text.as_str()) {
+            None => call_tool("Read", json!({ "path": "note.txt" })),
+            Some(result) if result.contains("await tools.Read(input)") => call_tool(
+                "exec",
+                json!({ "code": "text(await tools.Read({ path: 'note.txt' }));" }),
+            ),
+            Some(result) => say(result),
+        },
+    )
+    .await;
+    let mut env = TestEnv::new();
+    std::fs::write(env.workspace.join("note.txt"), "nested tool reached").unwrap();
+    let root = env.init_root("root-nested", &mock.base_url(), "danger-full-access");
+
+    let out = run_in_workspace(&env, &root, "Read the note").await;
+    let answer = text_stdout(&out);
+    assert!(answer.contains("nested tool reached"), "{answer}");
+
+    wait_for_root_released(&root, Duration::from_secs(10)).await;
+}
+
+#[tokio::test]
+async fn run_tells_the_model_to_load_a_deferred_tool() {
+    let mock = start_mock_ai(
+        |req, _| match req.last_tool_result().map(|m| m.text.as_str()) {
+            None => call_tool("SessionList", json!({})),
+            Some(result) if result.contains("call tool_search with its name") => {
+                call_tool("tool_search", json!({ "query": "SessionList", "limit": 1 }))
+            }
+            Some(result) if result.contains(r#""activated":["SessionList"]"#) => {
+                call_tool("SessionList", json!({}))
+            }
+            Some(result) => say(result),
+        },
+    )
+    .await;
+    let mut env = TestEnv::new();
+    let root = env.init_root_with(
+        "root-deferred",
+        &mock.base_url(),
+        "danger-full-access",
+        json!({ "codeMode": false }),
+    );
+
+    let out = run_in_workspace(&env, &root, "List the sessions").await;
+    let answer = text_stdout(&out);
+    assert!(answer.contains(r#""sessions":["#), "{answer}");
 
     wait_for_root_released(&root, Duration::from_secs(10)).await;
 }
