@@ -152,6 +152,12 @@ impl Attempt {
             })
     }
 
+    fn unrecoverable_interruption(&self) -> Option<&str> {
+        self.interrupted
+            .as_deref()
+            .filter(|_| matches!(self.recovery, Some(AttemptRecovery::Blocked { .. })))
+    }
+
     pub fn recovery_allows_fallback(&self) -> bool {
         match &self.recovery {
             Some(AttemptRecovery::FrozenRetrySafe { .. }) => !self.semantic && !self.has_tools,
@@ -594,9 +600,13 @@ impl RunView {
             BlockerKind::CodeCellRecoveryUnavailable { .. } => {
                 "Could not recover the result of the original code execution.".into()
             }
-            BlockerKind::UnsupportedProtocol { protocol, version } => {
-                format!("Recovery is unavailable for {protocol} (version {version}).")
-            }
+            BlockerKind::UnsupportedProtocol { protocol, version } => self
+                .current_attempt
+                .and_then(|attempt| self.attempts.get(&attempt)?.unrecoverable_interruption())
+                .map_or_else(
+                    || format!("Recovery is unavailable for {protocol} (version {version})."),
+                    str::to_owned,
+                ),
             BlockerKind::CleanupUnconfirmed { reference } => {
                 format!(
                     "Could not confirm cleanup for {}.{}.",

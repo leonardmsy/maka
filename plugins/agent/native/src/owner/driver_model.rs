@@ -5815,11 +5815,7 @@ impl DriverModel {
             None
         };
         let Some(failure) = failure else {
-            let frozen = self.frozen_input(reader, view.run, &request).await?;
-            let parts = self
-                .validate_cold_contract(view, attempt, &request, &frozen)
-                .await?;
-            if parts.is_empty()
+            if original.observed == 0
                 && !original
                     .closed
                     .as_ref()
@@ -5834,6 +5830,10 @@ impl DriverModel {
                     contents: vec![],
                 });
             }
+            let frozen = self.frozen_input(reader, view.run, &request).await?;
+            let parts = self
+                .validate_cold_contract(view, attempt, &request, &frozen)
+                .await?;
             let proof = ContentBlob::json(&PrefixProof {
                 run: view.run,
                 attempt,
