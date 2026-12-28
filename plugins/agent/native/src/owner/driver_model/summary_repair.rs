@@ -180,6 +180,8 @@ impl DriverModel {
                 self.preparation_io()?, self.resources.clone(), &self.cancellation,
             ).await?;
             let built = async {
+                let target = ReplayTarget::new(&model, operation)
+                    .since_checkpoint(evidence.previous_checkpoint_id.as_deref());
                 let mut cursor = source.open(0);
                 while let Some(recipe) = cursor.next().await? {
                     if frozen.instructions.is_some() && matches!(recipe,
@@ -190,7 +192,7 @@ impl DriverModel {
                     if recipe.is_pinned_memory() {
                         continue;
                     }
-                    if let Some(recipe) = ReplayTarget::new(&model, operation).recipe(recipe).await? {
+                    if let Some(recipe) = target.recipe(recipe).await? {
                         builder.append_recipe(&recipe).await?;
                     }
                 }

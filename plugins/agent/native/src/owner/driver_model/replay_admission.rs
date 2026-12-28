@@ -19,11 +19,34 @@
 
 use maka_agent_engine::{PreparedModel, RunError, preparation};
 use maka_agent_facts::{
-    context::{CodexRequestProvenance, ModelOperation, codex_replay_allowed},
+    context::{
+        CodexRequestProvenance, ModelOperation, RequestContextEvidence, codex_replay_allowed,
+    },
     model::{ModelPart, PlaintextReasoningReplay, TextKind, prompt_source::source::*},
 };
-use maka_model::{ProviderKind, prompt::AssistantPart};
+use maka_model::{ProviderKind, prompt::AssistantPart, reasoning::thinking_is_bound};
 use std::sync::Arc;
+
+#[derive(Clone)]
+pub(in crate::owner) struct Producer {
+    model_id: String,
+    codex: Option<CodexRequestProvenance>,
+    checkpoint: Option<String>,
+}
+
+impl Producer {
+    pub fn new(model_id: String, evidence: RequestContextEvidence) -> Self {
+        Self {
+            model_id,
+            codex: evidence.model_context.and_then(|context| context.codex),
+            checkpoint: evidence.previous_checkpoint_id,
+        }
+    }
+
+    pub fn origin(&self) -> ReplayOrigin {
+        ReplayOrigin::observed(&self.model_id, self.codex.as_ref())
+    }
+}
 
 #[derive(Clone, Copy)]
 pub(in crate::owner) struct ReplayTarget<'a> {
@@ -32,6 +55,13 @@ pub(in crate::owner) struct ReplayTarget<'a> {
     provider: &'a ProviderKind,
     operation: ModelOperation,
     conversion: bool,
+    history: History<'a>,
+}
+
+#[derive(Clone, Copy)]
+enum History<'a> {
+    Rewritten,
+    SinceCheckpoint(Option<&'a str>),
 }
 
 #[derive(Clone, Copy)]
@@ -52,7 +82,13 @@ impl<'a> ReplayTarget<'a> {
             provider: &model.provider.kind,
             operation,
             conversion: false,
+            history: History::Rewritten,
         }
+    }
+
+    pub fn since_checkpoint(mut self, checkpoint: Option<&'a str>) -> Self {
+        self.history = History::SinceCheckpoint(checkpoint);
+        self
     }
 
     pub fn converting(mut self) -> Self {
@@ -74,6 +110,15 @@ impl<'a> ReplayTarget<'a> {
                     .map(|(old, new)| old.comp_hash == new.comp_hash),
                 self.operation,
             )
+    }
+
+    fn invalidates_thinking(self, producer: Option<&Producer>) -> bool {
+        let same_history = matches!(
+            (self.history, producer),
+            (History::SinceCheckpoint(checkpoint), Some(producer))
+                if checkpoint == producer.checkpoint.as_deref()
+        );
+        !same_history && thinking_is_bound(self.provider, self.model)
     }
 
     fn reasoning(self, model: &str, source: Option<&CodexRequestProvenance>) -> Reasoning {
@@ -100,8 +145,7 @@ impl<'a> ReplayTarget<'a> {
     pub fn part(
         self,
         part: &ModelPart,
-        model: &str,
-        source: Option<&CodexRequestProvenance>,
+        producer: Option<&Producer>,
     ) -> Result<Option<AssistantPart>, RunError> {
         let mut projected = preparation::assistant_part(part)?;
         if let ModelPart::Text {
@@ -109,6 +153,12 @@ impl<'a> ReplayTarget<'a> {
             ..
         } = part
         {
+            if self.invalidates_thinking(producer) {
+                return Ok(None);
+            }
+            let (model, source) = producer.map_or(("", None), |producer| {
+                (producer.model_id.as_str(), producer.codex.as_ref())
+            });
             match self.reasoning(model, source) {
                 Reasoning::Original => {}
                 Reasoning::Omit => return Ok(None),
@@ -139,6 +189,8 @@ impl<'a> ReplayTarget<'a> {
             operation: self.operation,
             conversion: self.conversion,
             incompatible: self.incompatible(),
+            invalidates_thinking: matches!(self.history, History::Rewritten)
+                && thinking_is_bound(self.provider, self.model),
         };
         let mut len = 0usize;
         let mut cursor = content.open(0);
@@ -166,6 +218,7 @@ struct RecipeAdmission {
     operation: ModelOperation,
     conversion: bool,
     incompatible: Reasoning,
+    invalidates_thinking: bool,
 }
 impl RecipeAdmission {
     fn decide(self, origin: ReplayOrigin) -> (Reasoning, bool) {
@@ -221,6 +274,7 @@ fn admitted_recipe(
             }
             Some(AssistantRecipe::CodexCompaction { item })
         }
+        AssistantRecipe::Reasoning { .. } if admission.invalidates_thinking => None,
         AssistantRecipe::Reasoning {
             text,
             provider_options,

@@ -194,7 +194,7 @@ impl DriverModel {
                                     "imported model part requires assistant historical role".into(),
                                 ));
                             }
-                            if let Some(mut part) = target.part(&part, "", None)? {
+                            if let Some(mut part) = target.part(&part, None)? {
                                 custom.mark(&mut part);
                                 assistant.push(part);
                             }

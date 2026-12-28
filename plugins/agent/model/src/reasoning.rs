@@ -18,13 +18,15 @@
  */
 
 use crate::{
-    ProviderKind,
+    ProviderConfig, ProviderKind,
     prompt::{AssistantPart, Message},
 };
 use maka_agent_facts::model::PlaintextReasoningReplay;
 use maka_agent_facts::model::PlaintextResponses;
+use maka_provider_protocol::anthropic::request::profile::Profile;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::borrow::Cow;
 
 /// Host-earned metadata contains boundaries, not a second copy of reasoning text.
 #[derive(Serialize, Deserialize)]
@@ -136,6 +138,21 @@ pub fn project(mut messages: Vec<Message>, provider: &ProviderKind) -> Vec<Messa
         |message| !matches!(message, Message::Assistant { content, .. } if content.is_empty()),
     );
     messages
+}
+
+/// Adaptive Claude models may reject thinking once the system prompt, tools or messages before it change.
+pub fn thinking_is_bound(provider: &ProviderKind, model: &str) -> bool {
+    matches!(provider, ProviderKind::Anthropic)
+        && Profile::for_model(&model.replace('.', "-")).adaptive
+}
+
+pub fn without_bound_thinking<'a>(provider: &ProviderConfig, options: &'a Value) -> Cow<'a, Value> {
+    if !thinking_is_bound(&provider.kind, &provider.model) {
+        return Cow::Borrowed(options);
+    }
+    let mut options = options.clone();
+    options["anthropic"]["sendReasoning"] = json!(false);
+    Cow::Owned(options)
 }
 
 fn responses_effort_str(level: maka_agent_facts::execution::ThinkingLevel) -> &'static str {
