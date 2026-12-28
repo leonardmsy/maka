@@ -181,7 +181,7 @@ fn native(
     Some(match protocol {
         ProviderToolProtocol::OpenaiResponses => ProviderTool {
             id: "openai.web_search".into(),
-            args: serde_json::json!({"searchContextSize":"medium"}),
+            args: serde_json::json!({}),
         },
         ProviderToolProtocol::DeepseekResponses => ProviderTool {
             id: match model.model.as_str() {
