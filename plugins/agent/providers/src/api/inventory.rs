@@ -187,8 +187,9 @@ fn model_info(provider: &str, row: &Value) -> Result<Option<ModelInfo>, Failure>
         Some(Value::String(value)) => Some(value.clone()),
         _ => return Err(Failure::InvalidResponse),
     };
-    model.context_window =
-        token_limit(row.get("context_length")).or_else(|| token_limit(row.get("context_window")));
+    model.context_window = token_limit(row.get("context_length"))
+        .or_else(|| token_limit(row.get("context_window")))
+        .or_else(|| token_limit(row.get("max_model_len")));
     model.input_limit = token_limit(row.get("max_input_tokens"));
     model.max_output_tokens =
         token_limit(row.get("max_output_tokens")).or_else(|| token_limit(row.get("max_tokens")));
