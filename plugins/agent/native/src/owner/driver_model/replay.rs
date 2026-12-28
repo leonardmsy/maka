@@ -26,7 +26,10 @@ use futures_util::future::BoxFuture;
 use maka_agent_engine::{RunError, preparation};
 use maka_agent_facts::{
     context::{CodexRequestProvenance, ModelPurpose},
-    durable::{AcceptedResult, Fact, ModelAttemptId, RecordedFact, StepId, ToolDecision, ToolKey},
+    durable::{
+        AcceptedResult, Fact, ModelAttemptId, RecordedFact, StepId, Terminal, ToolDecision,
+        ToolKey, Trigger,
+    },
     execution::SystemPrompt,
     model::{ModelPart, ModelToolCall, prompt::Message, prompt_source::source::ReplayOrigin},
     operation::RecordedOperationReply,
@@ -137,7 +140,7 @@ pub(crate) fn should_keep_assistant_batch(
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum FailureNote {
+pub(crate) enum TerminalNote {
     Include,
     Omit,
 }
@@ -145,7 +148,7 @@ pub(crate) enum FailureNote {
 pub(super) struct TailReplay<'a, 'source> {
     driver: &'a DriverModel,
     target: super::ReplayTarget<'a>,
-    failure_note: FailureNote,
+    terminal_note: TerminalNote,
     reader: &'a HistorySource<'source>,
     view: &'a RunView,
     prefix_attempt: Option<ModelAttemptId>,
@@ -179,12 +182,12 @@ impl<'a, 'source> TailReplay<'a, 'source> {
         step_cache: &'a mut BTreeMap<StepId, ReplayStep>,
         tool_calls: &'a mut BTreeMap<ToolKey, ModelToolCall>,
         preloaded: Option<&'a super::PreloadedContents>,
-        failure_note: FailureNote,
+        terminal_note: TerminalNote,
     ) -> Self {
         Self {
             driver,
             target,
-            failure_note,
+            terminal_note,
             reader,
             view,
             prefix_attempt,
@@ -218,7 +221,7 @@ impl<'a, 'source> TailReplay<'a, 'source> {
         let Self {
             driver,
             target,
-            failure_note,
+            terminal_note,
             reader,
             view,
             prefix_attempt,
@@ -534,19 +537,16 @@ impl<'a, 'source> TailReplay<'a, 'source> {
                 }
                 Ok(())
             }),
-            // Later turns otherwise replay the failed turn as if it had simply stopped.
+            // Later turns otherwise replay an unfinished turn as if it had completed.
             Fact::RunTerminated {
-                terminal: maka_agent_facts::durable::Terminal::Failed,
+                terminal,
                 diagnostic,
             } => Box::pin(async move {
                 assistant.flush(view, prefix_attempt, messages).await?;
-                if *failure_note == FailureNote::Include {
-                    messages
-                        .append(Message::user(failed_turn_note(
-                            view.spec.language,
-                            diagnostic.as_deref(),
-                        )))
-                        .await?;
+                if *terminal_note == TerminalNote::Include
+                    && let Some(note) = unfinished_turn_note(view, terminal, diagnostic.as_deref())
+                {
+                    messages.append(Message::user(note)).await?;
                 }
                 Ok(())
             }),
@@ -730,7 +730,22 @@ pub(crate) fn tool_message(call: &ModelToolCall, output: ToolOutput) -> Message 
 
 const MAX_FAILED_TURN_DIAGNOSTIC_CHARS: usize = 512;
 
-pub(crate) fn failed_turn_note(
+pub(crate) fn unfinished_turn_note(
+    view: &RunView,
+    terminal: &Terminal,
+    diagnostic: Option<&str>,
+) -> Option<String> {
+    let language = view.spec.language;
+    match terminal {
+        Terminal::Failed => Some(failed_turn_note(language, diagnostic)),
+        Terminal::Cancelled if view.spec.trigger != Trigger::ContextCompact => {
+            Some(maka_agent_facts::i18n::driver::stopped_turn_note(language).into())
+        }
+        Terminal::Cancelled | Terminal::Completed => None,
+    }
+}
+
+fn failed_turn_note(
     language: maka_agent_facts::language::Language,
     diagnostic: Option<&str>,
 ) -> String {

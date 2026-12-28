@@ -2177,7 +2177,7 @@ impl DriverModel {
                                 prev.recorded,
                                 prev.last_emitted_attempt,
                                 prev.allowed_attempts,
-                                replay::FailureNote::Include,
+                                replay::TerminalNote::Include,
                                 prefetched_slice,
                             )
                         })
@@ -2306,7 +2306,7 @@ impl DriverModel {
                             &mut system,
                             &mut messages,
                             after,
-                            replay::FailureNote::Include,
+                            replay::TerminalNote::Include,
                         )
                     })
                     .await?;
@@ -2379,7 +2379,7 @@ impl DriverModel {
                                         prev.recorded,
                                         prev.last_emitted_attempt,
                                         prev.allowed_attempts,
-                                        replay::FailureNote::Include,
+                                        replay::TerminalNote::Include,
                                         prefetched_slice,
                                     )
                                 })
@@ -2476,7 +2476,7 @@ impl DriverModel {
                                         recovered::RecordedInputs::default(),
                                         None,
                                         std::collections::BTreeSet::new(),
-                                        replay::FailureNote::Include,
+                                        replay::TerminalNote::Include,
                                         prefetched_slice,
                                     )
                                 })
@@ -2894,7 +2894,7 @@ impl DriverModel {
             recorded,
             last_emitted_attempt,
             allowed_attempts,
-            replay::FailureNote::Include,
+            replay::TerminalNote::Include,
             None,
         )
         .await?;
@@ -3987,7 +3987,7 @@ impl DriverModel {
                                     recovered::RecordedInputs::default(),
                                     None,
                                     std::collections::BTreeSet::new(),
-                                    replay::FailureNote::Include,
+                                    replay::TerminalNote::Include,
                                     Some((0, facts.as_slice())),
                                     &mut step_cache,
                                     &mut tool_calls,
@@ -4058,7 +4058,7 @@ impl DriverModel {
                                     recovered::RecordedInputs::default(),
                                     None,
                                     std::collections::BTreeSet::new(),
-                                    replay::FailureNote::Include,
+                                    replay::TerminalNote::Include,
                                     None,
                                 )
                                 .await?;
@@ -4084,7 +4084,7 @@ impl DriverModel {
                                     &mut None,
                                     messages,
                                     after,
-                                    replay::FailureNote::Include,
+                                    replay::TerminalNote::Include,
                                 )
                                 .await?;
                             if run == self.execution.run_id {
@@ -4280,7 +4280,7 @@ impl DriverModel {
                             system,
                             messages,
                             after,
-                            replay::FailureNote::Omit,
+                            replay::TerminalNote::Omit,
                         )
                         .await?;
                 }
@@ -4323,7 +4323,7 @@ impl DriverModel {
                             system,
                             messages,
                             0,
-                            replay::FailureNote::Omit,
+                            replay::TerminalNote::Omit,
                         )
                         .await?;
                 }
@@ -4346,7 +4346,7 @@ impl DriverModel {
         system: &'a mut Option<SystemPrompt>,
         messages: &'a mut preparation::PromptBuilder,
         after_revision: u64,
-        failure_note: replay::FailureNote,
+        terminal_note: replay::TerminalNote,
     ) -> BoxFuture<'a, Result<ReplayedTail, RunError>> {
         Box::pin(async move {
             let (tail, _, _) = self
@@ -4364,7 +4364,7 @@ impl DriverModel {
                     recovered::RecordedInputs::default(),
                     None,
                     std::collections::BTreeSet::new(),
-                    failure_note,
+                    terminal_note,
                     None,
                 )
                 .await?;
@@ -4391,7 +4391,7 @@ impl DriverModel {
         base_recorded: recovered::RecordedInputs,
         last_emitted_attempt: Option<ModelAttemptId>,
         allowed_attempts: std::collections::BTreeSet<ModelAttemptId>,
-        failure_note: replay::FailureNote,
+        terminal_note: replay::TerminalNote,
         prefetched: Option<(u64, &'a [Arc<RecordedFact>])>,
     ) -> BoxFuture<'a, Result<TailReplayOutcome, RunError>> {
         Box::pin(async move {
@@ -4449,7 +4449,7 @@ impl DriverModel {
                 base_recorded,
                 last_emitted_attempt,
                 allowed_attempts,
-                failure_note,
+                terminal_note,
                 effective_prefetched,
                 &mut step_cache,
                 &mut tool_calls,
@@ -4478,7 +4478,7 @@ impl DriverModel {
         base_recorded: recovered::RecordedInputs,
         last_emitted_attempt: Option<ModelAttemptId>,
         allowed_attempts: std::collections::BTreeSet<ModelAttemptId>,
-        failure_note: replay::FailureNote,
+        terminal_note: replay::TerminalNote,
         prefetched: Option<(u64, &'a [Arc<RecordedFact>])>,
         step_cache: &'a mut BTreeMap<StepId, replay_cache::ReplayStep>,
         tool_calls: &'a mut BTreeMap<ToolKey, maka_agent_facts::model::ModelToolCall>,
@@ -4510,7 +4510,7 @@ impl DriverModel {
                 step_cache,
                 tool_calls,
                 preloaded,
-                failure_note,
+                terminal_note,
             )
             .with_prefix_state(last_emitted_attempt, allowed_attempts);
             let mut after = start_after;

@@ -755,7 +755,7 @@ impl DriverModel {
                     base_recorded,
                     None,
                     std::collections::BTreeSet::new(),
-                    replay::FailureNote::Include,
+                    replay::TerminalNote::Include,
                     None,
                 )
                 .await?;

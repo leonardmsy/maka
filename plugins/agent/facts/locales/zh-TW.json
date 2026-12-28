@@ -86,6 +86,7 @@
     "cut_off_note": "[Host] 你上一次的回覆因上下文已滿被截斷。較早的歷史已整理成摘要；請繼續完成任務，不要假設被截斷的內容已經送達。",
     "failed_turn_note": "[Host] 這一輪失敗，在此結束。",
     "failed_turn_note_with_reason": "[Host] 這一輪失敗，在此結束：{reason}",
+    "stopped_turn_note": "[Host] 這一輪在完成前被停止。",
     "delegated_task_needs_attention": "你派發的任務（messageId: {message_id}）需要介入，尚未結束。用 {instruction} 查看待處理的提問或審批並在權限內處理，需要人工決策時轉告使用者；不要重複派發。任務結束後仍會通知你。",
     "delegated_task_ended": "你派發的任務（messageId: {message_id}）已結束，狀態：{status}。如需完整記錄可呼叫 {read_uri} 或 {session_read}。{inline_result}",
     "operation_result_unknown": "操作結果尚未確認，請檢查目前狀態後繼續。"
