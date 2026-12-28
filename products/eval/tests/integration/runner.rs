@@ -395,13 +395,19 @@ fn discover_hosts(
 
 #[cfg(unix)]
 fn assert_pid_exited(pid: libc::pid_t) {
+    use maka_process::lifetime::ProcessIdentity;
+
     assert!(pid > 0);
     // SAFETY: signal 0 probes PID existence without sending a signal.
-    assert_eq!(
-        unsafe { libc::kill(pid, 0) },
-        -1,
-        "PID {pid} is still alive"
-    );
+    if unsafe { libc::kill(pid, 0) } == 0 {
+        // An exited process keeps its PID until it is reaped.
+        ProcessIdentity::current().expect("processes are observable");
+        assert!(
+            ProcessIdentity::capture(pid as u32).is_err(),
+            "PID {pid} is still alive"
+        );
+        return;
+    }
     assert_eq!(
         io::Error::last_os_error().raw_os_error(),
         Some(libc::ESRCH),
