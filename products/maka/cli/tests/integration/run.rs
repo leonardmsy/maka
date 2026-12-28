@@ -801,7 +801,8 @@ async fn run_reuses_service_host_and_keeps_a_pending_permission_until_stopped() 
 }
 
 /// A stdio MCP server that announces changed tools: `grow` adds `grown`, `shrink` withdraws
-/// `extra` and answers once the release file exists, `spoil` makes later listings fail.
+/// `extra` and answers once the release file exists, `spoil` makes later listings fail,
+/// `extra` ends the server after its answer.
 const CHANGING_MCP_SERVER: &str = r#"
 const fs = require('fs');
 const [log, release] = process.argv.slice(1);
@@ -834,6 +835,10 @@ require('readline').createInterface({ input: process.stdin }).on('line', (line) 
       spoiled = true;
       change(tools);
     }
+    if (params.name === 'extra') {
+      answer();
+      return process.stdout.end(() => process.exit());
+    }
     if (params.name !== 'shrink') return answer();
     change(tools.filter((name) => name !== 'extra'));
     send({ id: 'read', method: 'ping' });
@@ -847,19 +852,33 @@ require('readline').createInterface({ input: process.stdin }).on('line', (line) 
 "#;
 
 /// A host whose only MCP server is `CHANGING_MCP_SERVER`. The model calls the tool its
-/// prompt names and then repeats the tool's answer.
+/// prompt names and then repeats the tool's answer. For `nothing` it calls no MCP tool and
+/// waits for the release file.
 struct ChangingMcpHost {
     env: TestEnv,
     root: PathBuf,
     log: PathBuf,
     release: PathBuf,
+    waiting: PathBuf,
     serve: (Child, std::thread::JoinHandle<()>),
     _mock: MockAiServer,
 }
 
 impl ChangingMcpHost {
     async fn start() -> Self {
-        let mock = start_mock_ai(|req, _| {
+        let mut env = TestEnv::new();
+        let log = env.base_dir().join("mcp-log.txt");
+        let release = env.base_dir().join("mcp-release");
+        let waiting = env.base_dir().join("waiting");
+        let wait = format!(
+            "await tools.Write({});
+             while (!JSON.stringify(await tools.Read({})).includes('released'))
+               await new Promise((next) => setTimeout(next, 100));
+             text('released');",
+            json!({ "path": waiting, "content": "" }),
+            json!({ "path": release })
+        );
+        let mock = start_mock_ai(move |req, _| {
             let answer = req
                 .messages
                 .iter()
@@ -868,11 +887,14 @@ impl ChangingMcpHost {
                 Some(answer) => (TurnPlan::new().push_text(&answer.text), FinishReason::Stop),
                 None => {
                     let prompt = req.raw_body["messages"].to_string();
-                    let tool = ["grown", "grow", "shrink", "spoil"]
+                    let tool = ["grown", "grow", "shrink", "spoil", "extra", "nothing"]
                         .into_iter()
                         .find(|tool| prompt.contains(&format!("Call {tool}")))
                         .unwrap();
-                    let code = format!("text(await tools.mcp__changing__{tool}({{}}));");
+                    let code = match tool {
+                        "nothing" => wait.clone(),
+                        _ => format!("text(await tools.mcp__changing__{tool}({{}}));"),
+                    };
                     (
                         TurnPlan::new().push_tool_call("call_mcp", "exec", json!({ "code": code })),
                         FinishReason::ToolCalls,
@@ -882,9 +904,6 @@ impl ChangingMcpHost {
             plan.with_usage(Usage::new(100, 20)).finish(finish)
         })
         .await;
-        let mut env = TestEnv::new();
-        let log = env.base_dir().join("mcp-log.txt");
-        let release = env.base_dir().join("mcp-release");
         std::fs::create_dir_all(env.home.join(".maka")).unwrap();
         let servers = json!({ "mcpServers": {
             "changing": { "command": "node", "args": ["-e", CHANGING_MCP_SERVER, &log, &release] }
@@ -897,6 +916,7 @@ impl ChangingMcpHost {
             root,
             log,
             release,
+            waiting,
             serve,
             _mock: mock,
         }
@@ -988,6 +1008,27 @@ async fn run_goes_on_when_a_later_run_reconnects_the_mcp_server() {
          refused grow,shrink,spoil\nstarted\nlisted grow,shrink,spoil,extra\n"
     );
     host.release(first).await;
+    host.stop();
+}
+
+#[tokio::test]
+async fn run_reports_an_mcp_server_that_ended_and_reconnected() {
+    let host = ChangingMcpHost::start().await;
+    let first = tokio::spawn(host.call("nothing"));
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !host.waiting.exists() {
+        assert!(Instant::now() < deadline, "the first run does not wait");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    host.call("extra").await;
+    let later = host.call("grow").await;
+    assert!(text_stdout(&later).contains("grow answered"));
+    assert_eq!(host.log().matches("started").count(), 2);
+    std::fs::write(&host.release, "released").unwrap();
+    let out = first.await.unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("internal binding changed"), "{stderr}");
     host.stop();
 }
 

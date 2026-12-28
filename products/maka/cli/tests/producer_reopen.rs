@@ -1390,22 +1390,20 @@ async fn body(
         one(&after, "model_attempt_admitted"),
         one(&before, "model_attempt_admitted")
     );
-    if correction.is_some() {
-        assert_eq!(
-            one(&after, "blocked")["fact"]["reason"]["protocol"],
-            "maka.native-model-input/provider-effects-or-unproved-adapter"
-        );
-    } else {
-        let interrupted = one(&after, "model_interrupted");
-        let recovery = one(&after, "attempt_recovery_recorded");
-        assert_eq!(recovery["fact"]["recovery"]["kind"], "blocked");
-        assert_eq!(interrupted["fact"]["attempt"], recovery["fact"]["attempt"]);
-        assert_eq!(
-            recovery["fact"]["attempt"],
-            one(&before, "model_attempt_prepared")["fact"]["attempt"]
-        );
-    }
-    assert_eq!(one(&after, "run_terminated")["fact"]["terminal"], "failed");
+    let interrupted = one(&after, "model_interrupted");
+    let recovery = one(&after, "attempt_recovery_recorded");
+    assert_eq!(recovery["fact"]["recovery"]["kind"], "blocked");
+    assert_eq!(interrupted["fact"]["attempt"], recovery["fact"]["attempt"]);
+    assert_eq!(
+        recovery["fact"]["attempt"],
+        one(&before, "model_attempt_prepared")["fact"]["attempt"]
+    );
+    let terminated = one(&after, "run_terminated");
+    assert_eq!(terminated["fact"]["terminal"], "failed");
+    assert_eq!(
+        terminated["fact"]["diagnostic"],
+        interrupted["fact"]["diagnostic"]
+    );
     assert!(!after.iter().any(|record| matches!(
         record["fact"]["kind"].as_str(),
         Some("model_observed" | "model_closed" | "retry_charged" | "stop_requested")
