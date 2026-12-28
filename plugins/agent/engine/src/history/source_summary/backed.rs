@@ -1001,7 +1001,7 @@ pub(super) async fn fit(
         .min(media);
     let mut selected = media - max_files;
     let system_tokens = index.system_breakdown.estimated_tokens();
-    let mut text_bytes = max_bytes.saturating_sub(system_tokens.saturating_mul(3));
+    let mut text_bytes = crate::context_input::excerpt_bytes(tokens, system_tokens);
     loop {
         if cancel.is_cancelled() {
             return Err(RunError::Cancelled.into());
@@ -1028,21 +1028,23 @@ pub(super) async fn fit(
             }
         }
         let (earlier, recent_label) = headings(language);
+        let recent_bytes = recent.length.min(text_bytes / 3);
+        let end_bytes = (text_bytes - recent_bytes) / 2;
         pieces.push(literal("\n"));
         pieces.push(literal(earlier));
         pieces.push(literal("\n"));
-        head.excerpt(&arena, text_bytes / 3, language, &mut pieces)
+        head.excerpt(&arena, end_bytes, language, &mut pieces)
             .await
             .map_err(failure)?;
         pieces.push(literal("\n"));
         pieces.push(literal(recent_label));
         pieces.push(literal("\n"));
         recent
-            .excerpt(&arena, text_bytes / 3, language, &mut pieces)
+            .excerpt(&arena, recent_bytes, language, &mut pieces)
             .await
             .map_err(failure)?;
         pieces.push(literal("\n"));
-        tail.excerpt(&arena, text_bytes / 3, language, &mut pieces)
+        tail.excerpt(&arena, end_bytes, language, &mut pieces)
             .await
             .map_err(failure)?;
         let text_length = pieces_bytes(&pieces).map_err(failure)?;

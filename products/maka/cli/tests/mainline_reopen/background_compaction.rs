@@ -19,7 +19,7 @@
 
 use super::*;
 use base64::Engine as _;
-use maka_mock_ai::TurnHandle;
+use maka_mock_ai::{TurnHandle, context_overflow_error};
 
 const COVERED_INPUT: &str = "I prefer cobalt-covered-input for this project.";
 const SUMMARY_PROMPT: &str = "cobalt-fixture-compaction-prompt";
@@ -27,6 +27,7 @@ const CHECKPOINT: &str = "cobalt-reusable-checkpoint";
 const PREFIX_CALL: &str = "prefix-shell";
 const SUFFIX_CALL: &str = "suffix-shell";
 const LATER_INPUT: &str = "cobalt-later-input";
+const OVERFLOWING_INPUT: &str = "cobalt-overflowing-input";
 const LATER_ANSWER: &str = "Answer produced after the checkpoint's source cut.";
 const SOURCE_IMAGE: &[u8] = include_bytes!("../../../../../assets/logo.png");
 
@@ -173,6 +174,81 @@ async fn verify_cross_run_cut(sandbox: &Sandbox, session: &str, producer: &Value
     );
 }
 
+async fn create_session(
+    client: &Client,
+    sandbox: &Sandbox,
+    base: &str,
+    tools: Option<[&str; 1]>,
+) -> String {
+    let catalog = call(
+        client,
+        "settings",
+        "connections",
+        json!({"kind":"start"}),
+        Attachments::new(),
+    )
+    .await;
+    assert_eq!(catalog["kind"], "ready");
+    let created = call(client, "settings", "create", json!({
+        "expectedCatalogRevision":catalog["revision"], "connection":{
+            "slug":"background-compaction", "name":"Background compaction loopback",
+            "provider":{"packageId":"maka.providers","entryId":"maka.providers","scope":"profile","name":"openai-compatible"},
+            "configuration":{"baseUrl":base},"enabled":true,"enabledModelIds":["gpt-4.1"],
+            "modelOverrides":{"gpt-4.1":{
+                "codeMode":false,"apiProtocol":"openai-chat-completions","contextWindow":60_000,"inputLimit":60_000,
+                "vision":true,"imageInput":{"mimeTypes":["image/png"],"maxWidth":96,"maxHeight":96}
+            }}
+        }
+    }), Attachments::new()).await;
+    assert_eq!(created["kind"], "committed", "{created}");
+    let connection = &created["connection"]["connectionId"];
+    let detail = call(
+        client,
+        "settings",
+        "connection",
+        json!({"connectionId":connection}),
+        Attachments::new(),
+    )
+    .await;
+    let secret: Arc<dyn ReadResource> = Arc::new(FixtureKey);
+    let saved = call(
+        client,
+        "settings",
+        "saveCredential",
+        json!({"expected":detail["target"],"expectedCredential":null}),
+        Attachments::from([("secret".into(), secret)]),
+    )
+    .await;
+    assert_eq!(saved["kind"], "saved", "{saved}");
+    let created = call(client, "agent", "create", json!({
+        "title":"Background compaction","automaticTitle":false,"labels":[],"tools":tools,
+        "workspace":{"kind":"directory","path":sandbox.workspace},
+        "backend":{"kind":"model","connectionId":connection,"modelId":"gpt-4.1","thinkingLevel":null}
+    }), Attachments::new()).await;
+    assert_eq!(created["kind"], "created", "{created}");
+    let session = created["session"]["id"].as_str().unwrap().to_owned();
+    let metadata = call(
+        client,
+        "agent",
+        "compactionPrompt",
+        json!({"sessionId":session}),
+        Attachments::new(),
+    )
+    .await;
+    let updated = call(
+        client,
+        "agent",
+        "setCompactionPrompt",
+        json!({
+            "sessionId":session,"expectedRevision":metadata["revision"],"prompt":SUMMARY_PROMPT
+        }),
+        Attachments::new(),
+    )
+    .await;
+    assert_eq!(updated["kind"], "committed", "{updated}");
+    session
+}
+
 #[derive(Clone, Copy)]
 enum Scenario {
     WithinRun { image: bool },
@@ -214,45 +290,13 @@ async fn exercise(scenario: Scenario) {
     let mut host = Host::spawn(&sandbox).unwrap();
     let result = AssertUnwindSafe(tokio::time::timeout(Duration::from_secs(100), async {
         let (mut client, _) = host.ready().await.unwrap();
-        let catalog = call(&client, "settings", "connections", json!({"kind":"start"}), Attachments::new()).await;
-        assert_eq!(catalog["kind"], "ready");
-        let created = call(&client, "settings", "create", json!({
-            "expectedCatalogRevision":catalog["revision"], "connection":{
-                "slug":"background-compaction", "name":"Background compaction loopback",
-                "provider":{"packageId":"maka.providers","entryId":"maka.providers","scope":"profile","name":"openai-compatible"},
-                "configuration":{"baseUrl":base},"enabled":true,"enabledModelIds":["gpt-4.1"],
-                "modelOverrides":{"gpt-4.1":{
-                    "codeMode":false,"apiProtocol":"openai-chat-completions","contextWindow":60_000,"inputLimit":60_000,
-                    "vision":true,"imageInput":{"mimeTypes":["image/png"],"maxWidth":96,"maxHeight":96}
-                }}
-            }
-        }), Attachments::new()).await;
-        assert_eq!(created["kind"], "committed", "{created}");
-        let connection = &created["connection"]["connectionId"];
-        let detail = call(&client, "settings", "connection", json!({"connectionId":connection}), Attachments::new()).await;
-        let secret: Arc<dyn ReadResource> = Arc::new(FixtureKey);
-        let saved = call(&client, "settings", "saveCredential",
-            json!({"expected":detail["target"],"expectedCredential":null}),
-            Attachments::from([("secret".into(), secret)]),
-        ).await;
-        assert_eq!(saved["kind"], "saved", "{saved}");
         let tools_opt = if matches!(scenario, Scenario::ToolRequested) {
             None
         } else {
             Some(["Shell"])
         };
-        let created = call(&client, "agent", "create", json!({
-            "title":"Background compaction","automaticTitle":false,"labels":[],"tools":tools_opt,
-            "workspace":{"kind":"directory","path":sandbox.workspace},
-            "backend":{"kind":"model","connectionId":connection,"modelId":"gpt-4.1","thinkingLevel":null}
-        }), Attachments::new()).await;
-        assert_eq!(created["kind"], "created", "{created}");
-        let session = created["session"]["id"].as_str().unwrap();
-        let metadata = call(&client, "agent", "compactionPrompt", json!({"sessionId":session}), Attachments::new()).await;
-        let updated = call(&client, "agent", "setCompactionPrompt", json!({
-            "sessionId":session,"expectedRevision":metadata["revision"],"prompt":SUMMARY_PROMPT
-        }), Attachments::new()).await;
-        assert_eq!(updated["kind"], "committed", "{updated}");
+        let session = create_session(&client, &sandbox, &base, tools_opt).await;
+        let session = session.as_str();
 
         let image = matches!(scenario, Scenario::WithinRun { image: true });
         let attachment_ids = if image {
@@ -484,4 +528,89 @@ async fn proactive_compaction_adopted_by_compact_context_does_not_trigger_memory
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn steering_preserves_calibration_for_background_compaction() {
     exercise(Scenario::Steered).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn overflow_summary_excerpts_recent_conversation_from_the_newest_user_message() {
+    let sandbox = Sandbox::new().await.unwrap();
+    let mut server = MockAiBuilder::new()
+        .control(ControlPlaneConfig {
+            models: vec![ModelEntry::simple("gpt-4.1")],
+            ..Default::default()
+        })
+        .interactive(16)
+        .start()
+        .await
+        .unwrap();
+    let base = server.base_url();
+    let mut requests = server.take_interactive_rx().unwrap();
+    let mut host = Host::spawn(&sandbox).unwrap();
+    let result = AssertUnwindSafe(tokio::time::timeout(Duration::from_secs(60), async {
+        let (mut client, _) = host.ready().await.unwrap();
+        let session = create_session(&client, &sandbox, &base, Some(["Shell"])).await;
+        let send = async |message: String| {
+            let sent = call(
+                &client,
+                "agent",
+                "send",
+                json!({"sessionId":session,"message":message,"delivery":"queue"}),
+                Attachments::new(),
+            )
+            .await;
+            assert!(
+                matches!(sent["kind"].as_str(), Some("started" | "queued")),
+                "{sent}"
+            );
+            json!({"kind":"message","messageId":sent["messageId"]})
+        };
+
+        let covered = send(COVERED_INPUT.into()).await;
+        next_post(&mut requests, "earlier turn")
+            .await
+            .finish(&"x".repeat(45_000));
+        work(&client, &session, covered, Some("completed")).await;
+
+        let overflowing = send(format!("{OVERFLOWING_INPUT} {}", "y".repeat(45_000))).await;
+        let main = next_post(&mut requests, "overflowing main").await;
+        assert!(main.contains(OVERFLOWING_INPUT), "{}", main.body);
+        let overflowed_bytes = main.body["messages"].to_string().len();
+        main.handle
+            .send_plan(TurnPlan::http_error(context_overflow_error(
+                Protocol::OpenaiChatCompletions,
+                40_000,
+                30_000,
+            )));
+
+        let summary = next_post(&mut requests, "overflow summary").await;
+        let messages = summary.body["messages"].as_array().unwrap();
+        let recent = messages
+            .iter()
+            .filter_map(|message| message["content"].as_str())
+            .find_map(|text| text.split_once("\nRecent conversation:\n"))
+            .map(|(_, recent)| recent)
+            .unwrap_or_else(|| panic!("summary was not excerpted: {}", summary.body));
+        let newest = recent.lines().next().unwrap();
+        assert!(newest.contains(OVERFLOWING_INPUT), "{recent}");
+        assert_eq!(messages.last().unwrap()["content"], SUMMARY_PROMPT);
+        let summary_bytes = summary.body["messages"].to_string().len();
+        assert!(
+            summary_bytes * 3 < overflowed_bytes * 2,
+            "summary {summary_bytes} bytes, overflowed request {overflowed_bytes} bytes"
+        );
+        summary.finish(CHECKPOINT);
+
+        let resumed = next_post(&mut requests, "main after overflow summary").await;
+        assert!(resumed.contains(CHECKPOINT), "{}", resumed.body);
+        resumed.finish("Done after the overflow summary.");
+        work(&client, &session, overflowing, Some("completed")).await;
+        host.quit(&mut client).await.unwrap();
+    }))
+    .catch_unwind()
+    .await;
+    server.shutdown().await;
+    host.cleanup().await.unwrap();
+    match result {
+        Ok(result) => result.expect("bounded overflow summary"),
+        Err(panic) => std::panic::resume_unwind(panic),
+    }
 }

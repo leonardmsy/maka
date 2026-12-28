@@ -693,9 +693,9 @@ pub(crate) async fn fit(
     let system_tokens = system.iter().fold(0u64, |total, message| {
         total.saturating_add(message.breakdown.estimated_tokens())
     });
-    let mut text_bytes = plan
-        .max_bytes
-        .saturating_sub(usize::try_from(system_tokens.saturating_mul(3)).unwrap_or(usize::MAX));
+    let mut text_bytes =
+        usize::try_from(crate::context_input::excerpt_bytes(tokens, system_tokens))
+            .unwrap_or(usize::MAX);
     loop {
         if cancel.is_cancelled() {
             return Err(RunError::Cancelled.into());
@@ -721,18 +721,20 @@ pub(crate) async fn fit(
             excerpt(&mut omission, &labels, plan.max_bytes / 8, language);
         }
         let (earlier, recent_label) = headings(language);
+        let recent_bytes = recent.len().min(text_bytes / 3);
+        let end_bytes = (text_bytes - recent_bytes) / 2;
         let mut text = String::with_capacity(plan.text_capacity);
         text.push_str(&omission);
         text.push('\n');
         text.push_str(earlier);
         text.push('\n');
-        excerpt(&mut text, &head, text_bytes / 3, language);
+        excerpt(&mut text, &head, end_bytes, language);
         text.push('\n');
         text.push_str(recent_label);
         text.push('\n');
-        excerpt(&mut text, &recent, text_bytes / 3, language);
+        excerpt(&mut text, &recent, recent_bytes, language);
         text.push('\n');
-        excerpt(&mut text, &tail, text_bytes / 3, language);
+        excerpt(&mut text, &tail, end_bytes, language);
         let used = media.files.iter().fold(
             system_tokens
                 .saturating_add(16)
