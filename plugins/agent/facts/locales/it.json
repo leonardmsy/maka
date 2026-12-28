@@ -86,6 +86,7 @@
     "cut_off_note": "[Host] La tua risposta precedente è stata interrotta perché la finestra di contesto era piena. La cronologia precedente è ora riassunta; continua l'attività senza dare per scontato che il testo tagliato sia stato consegnato.",
     "failed_turn_note": "[Host] Questo turno è fallito e si è concluso qui.",
     "failed_turn_note_with_reason": "[Host] Questo turno è fallito e si è concluso qui: {reason}",
+    "stopped_turn_note": "[Host] Questo turno è stato interrotto prima di essere completato.",
     "delegated_task_needs_attention": "L'attività che hai delegato (messageId: {message_id}) richiede attenzione e non è ancora terminata. Ispeziona {instruction} nell'ambito della tua autorità attuale; chiedi all'utente se è necessario un intervento umano. Non inviare nuovamente l'attività. Riceverai comunque una notifica al termine.",
     "delegated_task_ended": "L'attività che hai delegato (messageId: {message_id}) si è conclusa con stato {status}. Per il contesto completo o gli output degli strumenti, chiama {read_uri} o {session_read}.{inline_result}",
     "operation_result_unknown": "L'esito dell'operazione è sconosciuto. Verifica lo stato attuale e prosegui da lì."

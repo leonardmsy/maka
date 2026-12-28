@@ -86,6 +86,7 @@
     "cut_off_note": "[Host] コンテキストウィンドウが上限に達したため、前回の応答は途中で打ち切られました。以前の履歴は要約されています。打ち切られた内容がユーザーに届いたとは仮定せず、タスクを続行してください。",
     "failed_turn_note": "[Host] このターンは失敗し、ここで終了しました。",
     "failed_turn_note_with_reason": "[Host] このターンは失敗し、ここで終了しました：{reason}",
+    "stopped_turn_note": "[Host] このターンは完了前に停止されました。",
     "delegated_task_needs_attention": "委任したタスク（messageId: {message_id}）は対応が必要で、まだ完了していません。現在の権限の範囲内で {instruction} を確認して対処し、人手での操作が必要な場合はユーザーに依頼してください。タスクを再委任しないでください。完了時には別途通知されます。",
     "delegated_task_ended": "委任したタスク（messageId: {message_id}）がステータス {status} で終了しました。完全な文脈やツール出力が必要な場合は {read_uri} または {session_read} を呼び出してください。{inline_result}",
     "operation_result_unknown": "操作結果が不明です。現在の状態を確認してから続行してください。"

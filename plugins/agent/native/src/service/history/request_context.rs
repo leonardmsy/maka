@@ -27,7 +27,7 @@ use crate::owner::driver_model::{
     FrozenInput,
     history_source::HistorySource,
     replay::{
-        FailureNote,
+        TerminalNote,
         readonly::{
             ReadOnlyReplayOptions, ReadOnlyReplayState, ReconstructedMessage,
             append_step_steering_and_notifications_readonly, replay_run_facts_readonly,
@@ -1477,10 +1477,10 @@ fn reconstruct_history_source<'a>(
                 }
             }
 
-            let failure_note = if is_target_run {
-                FailureNote::Omit
+            let terminal_note = if is_target_run {
+                TerminalNote::Omit
             } else {
-                FailureNote::Include
+                TerminalNote::Include
             };
             let mut run_messages = Vec::new();
             let state = replay_run_facts_readonly(
@@ -1492,7 +1492,7 @@ fn reconstruct_history_source<'a>(
                     exclude_memory_tools: config.exclude_memory_tools,
                     include_user_message_ids: config.include_user_message_ids,
                     media_projection: config.media_projection,
-                    failure_note,
+                    terminal_note,
                 },
                 resources,
                 cancellation,

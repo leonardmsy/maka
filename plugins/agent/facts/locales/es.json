@@ -86,6 +86,7 @@
     "cut_off_note": "[Host] Tu respuesta anterior se cortó porque la ventana de contexto estaba llena. El historial anterior ya está resumido; continúa con la tarea sin asumir que el texto cortado se entregó.",
     "failed_turn_note": "[Host] Este turno falló y terminó aquí.",
     "failed_turn_note_with_reason": "[Host] Este turno falló y terminó aquí: {reason}",
+    "stopped_turn_note": "[Host] Este turno fue detenido antes de terminar.",
     "delegated_task_needs_attention": "Tu tarea delegada (messageId: {message_id}) requiere atención y no ha terminado. Inspecciona {instruction} dentro de tu autoridad actual; pregunta al usuario si se requiere intervención humana. No vuelvas a enviar la tarea. Igualmente recibirás una notificación cuando termine.",
     "delegated_task_ended": "Tu tarea delegada (messageId: {message_id}) terminó con el estado {status}. Para ver el contexto completo o las salidas de las herramientas, llama a {read_uri} o {session_read}.{inline_result}",
     "operation_result_unknown": "Se desconoce el resultado de la operación. Comprueba el estado actual y continúa desde ahí."

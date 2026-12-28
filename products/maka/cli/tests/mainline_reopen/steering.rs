@@ -664,3 +664,136 @@ async fn history_usage_and_model_time_match_between_live_and_forked_snapshot() {
         Err(payload) => std::panic::resume_unwind(payload),
     }
 }
+
+#[tokio::test]
+async fn stopped_turns_are_noted_for_later_turns_but_not_for_their_continuation() {
+    const FIRST: &str = "stopped-turn-first";
+    const ANSWER: &str = "stopped-turn-answer";
+    const NEXT: &str = "stopped-turn-next";
+    const NOTE: &str = "[Host] This turn was stopped before it finished.";
+
+    let model = "gpt-4.1";
+    let sandbox = Sandbox::new().await.unwrap();
+    let (requests, mut received) = mpsc::unbounded_channel();
+    let server = MockAiBuilder::new()
+        .control(ControlPlaneConfig {
+            models: vec![ModelEntry::simple(model)],
+            ..Default::default()
+        })
+        .handler_fn(move |req: &NormalizedRequest, _ctx: &TurnContext| {
+            let prompt = req.raw_body["input"].to_string();
+            let answer = TurnPlan::new()
+                .push_text("Ready.")
+                .with_usage(Usage::new(10, 3))
+                .finish(FinishReason::Stop);
+            if !prompt.contains(FIRST) {
+                return answer;
+            }
+            requests.send(req.raw_body["input"].clone()).unwrap();
+            if prompt.contains(NEXT) {
+                answer
+            } else {
+                TurnPlan::new()
+                    .push_text(ANSWER)
+                    .push_reasoning("unfinished")
+                    .push(TurnEvent::Stall)
+            }
+        })
+        .start()
+        .await
+        .unwrap();
+    let connection = seed_connection(
+        &sandbox,
+        "stopped-turn",
+        "openai",
+        model,
+        "openai-responses",
+        server.base_url(),
+    )
+    .await;
+    let mut host = Host::spawn(&sandbox).unwrap();
+    let (mut client, _) = host.ready().await.unwrap();
+
+    async fn stop(client: &Client, session: &str, target: Value) -> Value {
+        let run = work(client, session, target, None).await["execution"]["runId"].clone();
+        let stopped = call(
+            client,
+            "agent",
+            "stop",
+            json!({"sessionId": session, "runId": run}),
+            Attachments::new(),
+        )
+        .await;
+        assert_eq!(stopped["requested"], true, "{stopped}");
+        work(
+            client,
+            session,
+            json!({"kind": "run", "runId": run}),
+            Some("cancelled"),
+        )
+        .await["execution"]
+            .clone()
+    }
+
+    fn user_texts(messages: &Value) -> Vec<String> {
+        messages
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|message| message["role"] == "user")
+            .map(|message| message["content"].to_string())
+            .collect()
+    }
+
+    let result = AssertUnwindSafe(tokio::time::timeout(Duration::from_secs(60), async {
+        save_fixture_credential(&client, &connection).await;
+        let selection = json!({"connectionId": connection, "modelId": model});
+        let created = call(&client, "agent", "create", json!({
+            "title": "Stopped turns", "automaticTitle": false, "labels": [], "tools": [],
+            "workspace": {"kind": "directory", "path": sandbox.workspace},
+            "backend": {"kind": "model", "connectionId": connection, "modelId": model, "thinkingLevel": null}
+        }), Attachments::new()).await;
+        let session = created["session"]["id"].as_str().unwrap();
+        let sent = call(&client, "agent", "send", json!({"sessionId": session, "message": FIRST, "delivery": "queue"}), Attachments::new()).await;
+        received.recv().await.unwrap();
+        while !call(&client, "agent", "history", json!({"sessionId": session, "position": {"kind": "start"}, "view": "conversation"}), Attachments::new()).await.to_string().contains(ANSWER) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let source = stop(&client, session, json!({"kind": "message", "messageId": sent["messageId"]})).await;
+
+        let continued = call(&client, "agent", "continueRun", json!({
+            "sessionId": session, "sourceRunId": source["runId"], "sourceHighWater": source["highWater"],
+            "model": selection, "thinkingLevel": null
+        }), Attachments::new()).await;
+        assert_eq!(continued["kind"], "started", "{continued}");
+        let continuation = user_texts(&received.recv().await.unwrap());
+        assert!(continuation.last().unwrap().contains("Continue from where the previous response stopped"), "{continuation:?}");
+        assert!(!continuation.iter().any(|text| text.contains(NOTE)), "{continuation:?}");
+        stop(&client, session, json!({"kind": "run", "runId": continued["execution"]["runId"]})).await;
+
+        let compacting = call(&client, "agent", "compact", json!({
+            "sessionId": session, "model": selection, "thinkingLevel": null, "prompt": null
+        }), Attachments::new()).await;
+        assert_eq!(compacting["kind"], "started", "{compacting}");
+        received.recv().await.unwrap();
+        stop(&client, session, json!({"kind": "run", "runId": compacting["execution"]["runId"]})).await;
+
+        let sent = call(&client, "agent", "send", json!({"sessionId": session, "message": NEXT, "delivery": "queue"}), Attachments::new()).await;
+        let texts = user_texts(&received.recv().await.unwrap());
+        let markers: Vec<_> = texts
+            .iter()
+            .filter_map(|text| [FIRST, NOTE, NEXT].into_iter().find(|marker| text.contains(marker)))
+            .collect();
+        assert_eq!(markers, [FIRST, NOTE, NOTE, NEXT], "{texts:?}");
+        work(&client, session, json!({"kind": "message", "messageId": sent["messageId"]}), Some("completed")).await;
+        host.quit(&mut client).await.unwrap();
+    }))
+    .catch_unwind()
+    .await;
+    server.shutdown().await;
+    host.cleanup().await.unwrap();
+    match result {
+        Ok(result) => result.expect("stopped turn test timed out"),
+        Err(payload) => std::panic::resume_unwind(payload),
+    }
+}

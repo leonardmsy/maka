@@ -26,8 +26,8 @@ use super::super::{
     recovered::{self, RecordedInputs},
 };
 use super::{
-    FailureNote, failed_turn_note, load_recall_output_json, should_keep_assistant_batch,
-    strip_memory_facts_from_tool_output, tool_message,
+    TerminalNote, load_recall_output_json, should_keep_assistant_batch,
+    strip_memory_facts_from_tool_output, tool_message, unfinished_turn_note,
 };
 use maka_agent_engine::{
     RunError,
@@ -38,7 +38,7 @@ use maka_agent_facts::{
     context::{CodexRequestProvenance, ModelPurpose, RequestContextEvidence},
     durable::{
         ContentRef, Fact, FactId, ModelAttemptId, RequestSpec, RiskDecision, RunId, StepId,
-        Terminal, ToolDecision, ToolKey,
+        ToolDecision, ToolKey,
     },
     model::{
         ModelPart, TextKind,
@@ -72,7 +72,7 @@ pub(crate) struct ReadOnlyReplayOptions {
     pub exclude_memory_tools: bool,
     pub include_user_message_ids: bool,
     pub media_projection: MediaProjection,
-    pub failure_note: FailureNote,
+    pub terminal_note: TerminalNote,
 }
 
 #[derive(Default)]
@@ -586,16 +586,15 @@ pub(crate) async fn replay_run_facts_readonly(
                 }
             }
             Fact::RunTerminated {
-                terminal: Terminal::Failed,
+                terminal,
                 diagnostic,
             } => {
                 assistant.flush(view, out);
-                if options.failure_note == FailureNote::Include {
+                if options.terminal_note == TerminalNote::Include
+                    && let Some(note) = unfinished_turn_note(view, terminal, diagnostic.as_deref())
+                {
                     out.push(ReconstructedMessage {
-                        message: Message::user(failed_turn_note(
-                            view.spec.language,
-                            diagnostic.as_deref(),
-                        )),
+                        message: Message::user(note),
                         replay_origin: None,
                         is_native_checkpoint: false,
                     });
