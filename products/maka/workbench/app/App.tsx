@@ -217,7 +217,7 @@ import { RoomJoin } from './RoomJoin';
 import { openRoomJoin, roomInviteNavigation } from './roomInviteNavigation';
 import { subscribeRoomInviteLinks } from './roomInviteLinks';
 import { watchNotificationPress } from './notifications';
-import { errorText, renderText, UiError } from './text';
+import { errorMessage, errorText, renderText, UiError } from './text';
 import { collectUnread, runWithConcurrency } from './unread';
 
 type Configuration = {
@@ -1116,18 +1116,26 @@ function App(
     selection.set(next);
     persistSelection(next);
   };
+  const reportedDirectoryErrors = new Set<string>();
+  const reportDirectoryErrorOnce = (reason: unknown) => {
+    const detail = errorMessage(reason);
+    if (reportedDirectoryErrors.has(detail)) return;
+    reportedDirectoryErrors.add(detail);
+    reportRoots(reason);
+  };
+  const syncDirectory = (request: () => Promise<void>) =>
+    Promise.resolve()
+      .then(request)
+      .then(() => reportedDirectoryErrors.clear(), reportDirectoryErrorOnce)
+      .then(refreshRoots);
   let directoryRefresh: Promise<void> | undefined;
   const discover = () => {
     // Reflect any local Fleet disconnect/reconnecting transitions immediately without waiting
     // behind network directory/dial I/O.
     void refreshRoots().catch(reportRoots);
-    return (directoryRefresh ??= Promise.resolve()
-      .then(refreshDirectory)
-      .catch(reportRoots)
-      .then(refreshRoots)
-      .finally(() => {
-        directoryRefresh = undefined;
-      }));
+    return (directoryRefresh ??= syncDirectory(refreshDirectory).finally(() => {
+      directoryRefresh = undefined;
+    }));
   };
   const onSelectRoot = (
     nativeHost as {
@@ -1208,11 +1216,7 @@ function App(
       if (focused && !wasFocused) {
         inputSourcePreferences.onMainWindowFocus();
         if (hasRemote()) {
-          void Promise.resolve()
-            .then(notifyNetworkChange)
-            .catch(reportRoots)
-            .then(refreshRoots)
-            .catch(reportRoots);
+          void syncDirectory(notifyNetworkChange).catch(reportRoots);
         } else if (hasMultiComputer()) {
           checkConnections();
         }
