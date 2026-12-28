@@ -125,6 +125,53 @@ async fn magpie_discovery_preserves_advertised_model_capabilities() {
     );
 }
 
+#[tokio::test]
+async fn vllm_served_context_overrides_the_public_catalog() {
+    use super::DiscoveryTransport;
+    use maka_agent_facts::provider::Credential;
+    use maka_agent_ports::provider::{Context, Discovery};
+    use maka_providers::catalog::Snapshot;
+    use std::sync::{Arc, Mutex};
+    use tokio_util::sync::CancellationToken;
+
+    let id = "openai/gpt-oss-20b";
+    let public = ModelInfo {
+        context_window: Some(131_072),
+        ..ModelInfo::new(id)
+    };
+    let snapshot = Snapshot::for_model("openai-compatible", id, Some(public)).unwrap();
+    let binding = ApiProviders::definition("openai-compatible", Arc::new(snapshot)).unwrap();
+    let mut resolve = request(&binding, id, ModelOverride::default());
+    let mut discovered = binding
+        .discover(
+            Discovery {
+                connection: resolve.connection.clone(),
+                credential: Some(Credential {
+                    secret: "sk-test".into(),
+                    refresh_at: None,
+                }),
+                request_headers: Default::default(),
+            },
+            Context {
+                transport: Arc::new(DiscoveryTransport {
+                    requests: Mutex::new(vec![]),
+                    response: json!({"object":"list","data":[{
+                        "id":id,"object":"model","created":1798480199,
+                        "owned_by":"vllm","root":id,"parent":null,
+                        "max_model_len":65536
+                    }]}),
+                }),
+                cancellation: CancellationToken::new(),
+                interaction: None,
+            },
+        )
+        .await
+        .unwrap();
+    resolve.model = discovered.remove(0);
+    let model = binding.prepare(resolve).await.unwrap();
+    assert_eq!(model.info.context_window, Some(65_536));
+}
+
 #[test]
 fn image_generation_routing_prefers_active_connection_and_falls_back_deterministically() {
     use maka_agent_facts::configuration::policy::ImageGenerationPolicy;
