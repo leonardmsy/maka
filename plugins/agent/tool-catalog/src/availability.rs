@@ -313,6 +313,15 @@ impl Availability {
         })
     }
 }
+
+pub fn not_loaded(name: &str) -> ToolRejection {
+    ToolRejection::InvalidInput {
+        message: format!(
+            "{name} was not loaded in this step: call {SEARCH} with its name if you have not, then call it on the next model step"
+        ),
+    }
+}
+
 fn invalid() -> ToolRejection {
     ToolRejection::InvalidInput {
         message: "Search requires a nonempty query and an optional limit from 1 to 20".into(),

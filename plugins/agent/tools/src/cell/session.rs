@@ -353,6 +353,13 @@ impl CodeCells {
         }
     }
 
+    pub fn refuse_direct_call(&self, name: &str) -> ToolRejection {
+        super::invalid(format!(
+            "{name} is a nested tool: call it inside exec as await tools.{}(input)",
+            self.0.executor.tool_identifier(name)
+        ))
+    }
+
     pub fn cell_definitions(&self, availability: &Availability) -> Vec<ToolDefinition> {
         Self::cell_definitions_for(availability, self.0.executor.language())
     }
