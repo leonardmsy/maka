@@ -73,6 +73,23 @@ pub(crate) async fn evaluate(
             const content = typeof value === "string" ? value : stringify(value);
             check(emit({{kind:"text",text:content === undefined ? "undefined" : content}}));
         }};
+        const format = (value) => {{
+            if (typeof value !== "object" || value === null || value instanceof ErrorClass)
+                return describe(value);
+            const ancestors = [];
+            return stringify(value, function (_key, member) {{
+                if (typeof member === "bigint" || member instanceof ErrorClass) return describe(member);
+                if (typeof member !== "object" || member === null) return member;
+                while (ancestors.length > 0 && ancestors.at(-1) !== this) ancestors.pop();
+                if (ancestors.includes(member)) return "[Circular]";
+                ancestors.push(member);
+                return member;
+            }});
+        }};
+        const log = (...values) => {{
+            const line = values.map(format).join(" ");
+            if (line.trim()) text(line);
+        }};
         const timers = new Map();
         let nextTimer = 0;
         const media = (type, value, detail) => {{
@@ -86,6 +103,7 @@ pub(crate) async fn evaluate(
         }};
         const helpers = {{
             text,
+            console: Object.freeze({{log, info: log, warn: log, error: log, debug: log}}),
             exit: () => {{ throw exitSignal; }},
             image: (value, detail) => {{
                 detail = detail ?? value?.detail ?? value?._meta?.["codex/imageDetail"];
@@ -197,7 +215,7 @@ pub(crate) async fn evaluate(
                 }} }});
             }}
         }};
-        for (const name of ["Deno", "console", "Atomics", "SharedArrayBuffer", "WebAssembly", "__bootstrap"])
+        for (const name of ["Deno", "Atomics", "SharedArrayBuffer", "WebAssembly", "__bootstrap"])
             delete globalThis[name];
     }})();"#
             ),
