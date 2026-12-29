@@ -43,7 +43,7 @@ use maka_event_log::SessionStore;
 use maka_model::{ModelExecutor, ModelPreparationResources, ModelRequest, ToolChoiceMode};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, panic::AssertUnwindSafe, sync::Arc};
+use std::{borrow::Cow, collections::BTreeMap, panic::AssertUnwindSafe, sync::Arc};
 use tokio::sync::mpsc;
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
@@ -1275,6 +1275,11 @@ impl DriverModel {
             purpose == ModelPurpose::Summary && native_compaction(&summary_options, model);
         let context = model.context.as_ref();
         validate_native_compaction_producer(native_compaction, context)?;
+        let options = if summary {
+            maka_model::reasoning::without_bound_thinking(&model.provider, &model.options)
+        } else {
+            Cow::Borrowed(&model.options)
+        };
         let settings = PromptSettings {
             operation: if native_compaction {
                 ModelOperation::CodexCompaction
@@ -1284,7 +1289,7 @@ impl DriverModel {
             codex: context.and_then(|value| value.codex.as_ref()),
             language: view.spec.language,
             provider: &model.provider,
-            options: &model.options,
+            options: &options,
             context_window: context.and_then(|value| value.model_context_window),
             tool_choice: ToolChoiceMode::Auto,
         };
@@ -1710,7 +1715,7 @@ impl DriverModel {
                 surface: surface.reference().clone(),
                 dynamic_context,
                 tool_catalog_digest,
-                provider_options: Some(model.options.clone()),
+                provider_options: Some(settings.options.clone()),
                 max_output_tokens: request.request.max_output_tokens,
             };
             let spec = RequestSpec {
@@ -2164,7 +2169,7 @@ impl DriverModel {
                         let mut ignored_system = None;
                         let (replayed_tail, recorded_after, allowed_attempts) = box_future(|| {
                             self.semantic_tail_from(
-                                target,
+                                target.since_checkpoint(previous_checkpoint_id.as_deref()),
                                 reader,
                                 view,
                                 prefix_attempt,
@@ -2288,17 +2293,15 @@ impl DriverModel {
                         )
                         .await?;
                     }
-                    let (source, baseline) = box_future(|| {
+                    let (source, baseline, previous_checkpoint_id) = box_future(|| {
                         self.request_base(target, reader, view.run, &request, &mut messages)
                     })
                     .await?;
                     source_evidence.cut = source.cut;
                     let mut system = baseline;
-                    let previous_checkpoint_id =
-                        self.request_checkpoint(reader, view.run, &request).await?;
                     let tail = box_future(|| {
                         self.semantic_tail(
-                            target,
+                            target.since_checkpoint(previous_checkpoint_id.as_deref()),
                             reader,
                             view,
                             prefix_attempt,
@@ -2366,7 +2369,7 @@ impl DriverModel {
                             let (replayed_tail, recorded_after, allowed_attempts) =
                                 box_future(|| {
                                     self.semantic_tail_from(
-                                        target,
+                                        target.since_checkpoint(previous_checkpoint_id.as_deref()),
                                         reader,
                                         view,
                                         prefix_attempt,
@@ -2463,7 +2466,7 @@ impl DriverModel {
                             let (replayed_tail, recorded_after, allowed_attempts) =
                                 box_future(|| {
                                     self.semantic_tail_from(
-                                        target,
+                                        target.since_checkpoint(previous_checkpoint_id.as_deref()),
                                         reader,
                                         view,
                                         prefix_attempt,
@@ -2881,7 +2884,7 @@ impl DriverModel {
         drop(prompt);
         drop(permit);
         self.semantic_tail_from(
-            target,
+            target.since_checkpoint(previous_checkpoint_id.as_deref()),
             &reader,
             &prev_view,
             None,
@@ -3525,13 +3528,23 @@ impl DriverModel {
         run: RunId,
         request: &RequestSpec,
         messages: &mut preparation::PromptBuilder,
-    ) -> Result<(RequestSource, Option<SystemPrompt>), RunError> {
+    ) -> Result<(RequestSource, Option<SystemPrompt>, Option<String>), RunError> {
         let frozen = self.frozen_input(reader, run, request).await?;
-        self.append_frozen_base(target, reader, run, request, &frozen, messages)
-            .await?;
+        let evidence: maka_agent_facts::context::RequestContextEvidence =
+            reader.decode(run, &request.provenance).await?;
+        let checkpoint = evidence.previous_checkpoint_id;
+        self.append_frozen_base(
+            target.since_checkpoint(checkpoint.as_deref()),
+            reader,
+            run,
+            request,
+            &frozen,
+            messages,
+        )
+        .await?;
         let source: RequestSource = reader.decode(run, &request.source_capture).await?;
         let system = frozen.system;
-        Ok((source, system))
+        Ok((source, system, checkpoint))
     }
 
     async fn decode<T: serde::de::DeserializeOwned>(
@@ -3817,14 +3830,11 @@ impl DriverModel {
                             run,
                             request,
                         }) => {
-                            self.request_base(target, reader, run, &request, messages)
+                            let (_, _, checkpoint) = self
+                                .request_base(target, reader, run, &request, messages)
                                 .await?;
                             last_mcp_tools = self.selected_mcp_tool_names(reader, run).await?;
-                            (
-                                Some(sequence),
-                                self.request_checkpoint(reader, run, &request).await?,
-                                None,
-                            )
+                            (Some(sequence), checkpoint, None)
                         }
                         Some(ProjectScanBase::Compacted { id, run, baseline }) => {
                             let capture = self
@@ -3889,6 +3899,7 @@ impl DriverModel {
                 }
             })
             .await?;
+            let target = target.since_checkpoint(previous_checkpoint_id.as_deref());
             loop {
                 let reader = current.as_ref();
                 let mut tail = ReplayedTail::default();
@@ -4103,17 +4114,6 @@ impl DriverModel {
         })
     }
 
-    async fn request_checkpoint(
-        &self,
-        reader: &HistorySource<'_>,
-        run: RunId,
-        request: &RequestSpec,
-    ) -> Result<Option<String>, RunError> {
-        let evidence: maka_agent_facts::context::RequestContextEvidence =
-            reader.decode(run, &request.provenance).await?;
-        Ok(evidence.previous_checkpoint_id)
-    }
-
     #[expect(
         clippy::too_many_arguments,
         reason = "Inherited replay keeps its original source, target, model capabilities and mutable prompt owners explicit"
@@ -4205,17 +4205,12 @@ impl DriverModel {
                 let run = ancestry[index].0.run;
                 let (previous, covered, request_after, mut last_mcp_tools) = match base {
                     Base::Request { after, request } => {
-                        let (_, baseline) = self
+                        let (_, baseline, checkpoint) = self
                             .request_base(target, reader, run, &request, messages)
                             .await?;
                         *system = baseline;
                         let last_mcp = self.selected_mcp_tool_names(reader, run).await?;
-                        (
-                            self.request_checkpoint(reader, run, &request).await?,
-                            None,
-                            Some(after),
-                            last_mcp,
-                        )
+                        (checkpoint, None, Some(after), last_mcp)
                     }
                     Base::Compacted { id, baseline } => {
                         let capture = self
@@ -4242,6 +4237,7 @@ impl DriverModel {
                         )
                     }
                 };
+                let target = target.since_checkpoint(previous.as_deref());
                 for (position, (prior, input)) in
                     ancestry.into_iter().enumerate().take(index + 1).rev()
                 {
@@ -4301,6 +4297,7 @@ impl DriverModel {
                 let (previous, mut last_mcp_tools) = self
                     .canonical_messages(target, &cut, modalities, language, messages)
                     .await?;
+                let target = target.since_checkpoint(previous.as_deref());
                 for (prior, input) in ancestry.into_iter().rev() {
                     merge_input_skills(system, &input)?;
                     self.project_message_input(

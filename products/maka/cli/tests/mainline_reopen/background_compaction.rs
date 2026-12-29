@@ -485,3 +485,6 @@ async fn proactive_compaction_adopted_by_compact_context_does_not_trigger_memory
 async fn steering_preserves_calibration_for_background_compaction() {
     exercise(Scenario::Steered).await;
 }
+
+#[path = "bound_thinking.rs"]
+mod bound_thinking;

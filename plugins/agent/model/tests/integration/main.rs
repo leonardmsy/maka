@@ -17,6 +17,7 @@
  * under the License.
  */
 
+mod bound_thinking;
 mod chat_prefix_media;
 mod image_generation;
 mod provider_compatible;

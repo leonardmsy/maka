@@ -531,7 +531,7 @@ impl DriverModel {
                 &reader,
                 view,
                 &model,
-                ReplayTarget::new(&model, frozen.operation),
+                ReplayTarget::new(&model, frozen.operation).since_checkpoint(Some(&checkpoint)),
                 frozen.operation,
                 baseline,
                 &checkpoint,
