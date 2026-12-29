@@ -23,7 +23,6 @@ use crate::facts::{ProviderFacts, ThinkingOffBehavior};
 use maka_agent_facts::execution::ThinkingLevel;
 use maka_agent_ports::model::ProviderKind;
 use maka_agent_ports::provider::Error;
-use maka_provider_protocol::anthropic::request::profile::Profile;
 use serde_json::{Value, json};
 use std::borrow::Cow;
 
@@ -164,7 +163,7 @@ fn anthropic(
         let adaptive = known
             .or(family_facts)
             .and_then(|item| item.anthropic_adaptive_thinking)
-            .unwrap_or_else(|| Profile::for_model(&family).adaptive);
+            .unwrap_or_else(|| claude_version(&family) >= Some((4, 6)));
         options["thinking"] = if adaptive {
             json!({"type":"adaptive", "display":"summarized"})
         } else {
@@ -179,9 +178,29 @@ fn anthropic(
     json!({"anthropic": options})
 }
 
+const CLAUDE_LINES: [&str; 5] = [
+    "claude-fable-",
+    "claude-haiku-",
+    "claude-mythos-",
+    "claude-opus-",
+    "claude-sonnet-",
+];
+
+/// `None` for a name such as `claude-office`, which a gateway can route to any model.
+fn claude_version(family: &str) -> Option<(u8, u8)> {
+    let version = CLAUDE_LINES
+        .iter()
+        .find_map(|line| family.strip_prefix(line))?;
+    // A part with more digits is a release date, as in `claude-opus-4-20250514`.
+    let mut parts = version
+        .split(|c: char| !c.is_ascii_digit())
+        .map_while(|part| part.parse().ok().filter(|part| *part < 10));
+    Some((parts.next()?, parts.next().unwrap_or(0)))
+}
+
 fn claude_family(model: &str) -> Cow<'_, str> {
     let family = model.rsplit('/').next().unwrap_or(model);
-    for prefix in ["claude-haiku-", "claude-opus-", "claude-sonnet-"] {
+    for prefix in CLAUDE_LINES {
         let Some((major, rest)) = family
             .strip_prefix(prefix)
             .and_then(|tail| tail.split_once('.'))

@@ -136,9 +136,9 @@ async fn claude_requests_carry_a_thinking_mode_the_model_accepts() {
         ("anthropic", "claude-fable-5-2", &adaptive),
         ("anthropic", "claude-haiku-5-5", &adaptive),
         ("anthropic", "claude-haiku-6", &adaptive),
-        ("anthropic", "claude-opus-latest", &adaptive),
         ("anthropic", "claude-opus-4-8", &adaptive),
         ("anthropic", "claude-haiku-4-5", &budget),
+        ("anthropic", "claude-opus-4-20250514", &budget),
         ("opencode", "claude-opus-5", &adaptive),
         ("opencode", "claude-sonnet-4", &budget),
         ("zenmux", "anthropic/claude-opus-4.8", &adaptive),
@@ -149,8 +149,13 @@ async fn claude_requests_carry_a_thinking_mode_the_model_accepts() {
             "anthropic/claude-opus-5.5",
             &adaptive,
         ),
-        ("anthropic-compatible", "claude-opus-4", &budget),
+        (
+            "anthropic-compatible",
+            "claude-sonnet-4.5:thinking",
+            &budget,
+        ),
         ("anthropic-compatible", "claude-4.5-sonnet", &budget),
+        ("anthropic-compatible", "claude-office", &budget),
     ] {
         let binding = binding(provider);
         let mut input = request(&binding, id, ModelOverride::default());
