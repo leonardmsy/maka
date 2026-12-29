@@ -56,6 +56,8 @@ export interface ImportDefaultProbe {
   readonly defaultDatabase?: string;
 }
 
+const MAKA_02_FOLDER = ['Maka', 'workspaces', 'default'];
+
 export const IMPORT_TOOLS: readonly ImportToolSpec[] = [
   {
     kind: 'claude_code',
@@ -82,6 +84,11 @@ export const IMPORT_TOOLS: readonly ImportToolSpec[] = [
     kind: 'deepseek_harness',
     label: 'DeepSeek Harness',
     defaultSegments: ['.dsh'],
+  },
+  {
+    kind: 'maka02',
+    label: 'Maka 0.2',
+    defaultSegments: ['Library', 'Application Support', ...MAKA_02_FOLDER],
   },
 ];
 
@@ -158,6 +165,18 @@ export const IMPORT_DEFAULT_PROBES: readonly ImportDefaultProbe[] = [
     candidates: {
       windows: [['.dsh']],
       posix: [['.dsh']],
+    },
+  },
+  {
+    id: 'maka02',
+    kind: 'maka02',
+    label: 'Maka 0.2',
+    candidates: {
+      windows: [['AppData', 'Roaming', ...MAKA_02_FOLDER]],
+      posix: [
+        ['Library', 'Application Support', ...MAKA_02_FOLDER],
+        ['.config', ...MAKA_02_FOLDER],
+      ],
     },
   },
 ];
@@ -674,8 +693,8 @@ export async function probeDefaultImportSources(
         continue;
       }
 
-      if (probe.kind === 'open_code') {
-        // Always verify and roll back an unreadable auto-registered OpenCode source
+      if (probe.kind === 'open_code' || probe.kind === 'maka02') {
+        // Always verify and roll back an unreadable auto-registered database source
         // even if the caller closed the dialog or switched computers mid-probe.
         let verified = false;
         try {
