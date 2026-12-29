@@ -2982,7 +2982,7 @@ async fn imported_custom_calls_are_sent_as_custom_calls() {
             })),
             item(json!({"type": "function_call_output", "call_id": "read", "output": "hello"})),
         ],
-        "openai-responses-compatible",
+        "openai",
         "openai-responses",
     )
     .await;
@@ -3007,6 +3007,46 @@ async fn imported_custom_calls_are_sent_as_custom_calls() {
             ["custom_tool_call_output", "list", null, null],
             ["function_call", "read", null, "{\"path\":\"a.txt\"}"],
             ["function_call_output", "read", null, null],
+        ])
+    );
+}
+
+#[tokio::test]
+async fn imported_custom_calls_become_functions_where_custom_tools_are_rejected() {
+    let item = |payload: Value| json!({"type": "response_item", "payload": payload});
+    let request = continue_codex_chat(
+        &[
+            json!({"type": "session_meta", "payload": {"id": "chat", "cwd": "/work"}}),
+            item(json!({
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "List the files"}]
+            })),
+            item(json!({
+                "type": "custom_tool_call",
+                "id": "ctc_1",
+                "call_id": "list",
+                "name": "exec",
+                "input": "ls"
+            })),
+            item(json!({"type": "custom_tool_call_output", "call_id": "list", "output": "a.txt"})),
+        ],
+        "openai-responses-compatible",
+        "openai-responses",
+    )
+    .await;
+    let calls: Vec<Value> = request["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|item| item.get("call_id").is_some())
+        .map(|item| json!([item["type"], item["arguments"]]))
+        .collect();
+    assert_eq!(
+        json!(calls),
+        json!([
+            ["function_call", "{\"code\":\"ls\"}"],
+            ["function_call_output", null],
         ])
     );
 }
@@ -3060,7 +3100,7 @@ async fn imported_codex_follow_up_tool_outputs_replay_without_duplicate_call_ids
                 "output": "{\"id\":10002,\"exit\":0,\"out\":\"done\"}"
             })),
         ],
-        "openai-responses-compatible",
+        "openai",
         "openai-responses",
     )
     .await;

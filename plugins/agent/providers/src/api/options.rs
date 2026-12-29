@@ -19,7 +19,10 @@
 
 use super::Wire;
 use super::{Selection, route::Route};
-use crate::facts::{ProviderFacts, ThinkingOffBehavior};
+use crate::facts::{
+    ProviderFacts, ThinkingOffBehavior,
+    adapter::{ResponsesContract, RuntimeAdapter},
+};
 use maka_agent_facts::execution::ThinkingLevel;
 use maka_agent_ports::model::ProviderKind;
 use maka_agent_ports::provider::Error;
@@ -58,7 +61,7 @@ pub(super) fn resolve(
         }
         ProviderKind::OpenaiCompatible { name } => {
             let mut options = compatible::chat_completions(name, thinking_level, parallel);
-            if let crate::facts::adapter::RuntimeAdapter::OpenaiCompatible {
+            if let RuntimeAdapter::OpenaiCompatible {
                 include_usage,
                 replay_assistant_reasoning_as,
                 ..
@@ -96,6 +99,16 @@ pub(super) fn resolve(
             json!({"openResponses":options})
         }
     };
+    if let RuntimeAdapter::OpenaiResponses {
+        responses:
+            ResponsesContract::Openai {
+                freeform_tools: Some(freeform),
+                ..
+            },
+    } = route.adapter
+    {
+        options["maka"]["freeformTools"] = json!(freeform);
+    }
     if let Some(tier) = service_tier {
         if !row.model.service_tiers.iter().any(|entry| entry.id == tier) {
             return Err(Error::Invalid(format!(
