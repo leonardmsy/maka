@@ -338,7 +338,7 @@ impl DriverModel {
                         | maka_model::ProviderKind::OpenResponses(_)
                         | maka_model::ProviderKind::Anthropic
                 );
-            let target = ReplayTarget::new(&model, frozen.operation);
+            let target = self.replay_target(&model, frozen.operation);
             let mut builder=preparation::PromptBuilder::new(self.preparation_io()?,self.resources.clone(),&self.cancellation).await?;
             let built=async{
                 if !use_dispatch && frozen.instructions.is_none(){
@@ -359,7 +359,7 @@ impl DriverModel {
                     if recipe.is_pinned_memory() || matches!(recipe, MessageRecipe::System { .. }) {
                         continue;
                     }
-                    if let Some(recipe) = target.recipe(recipe).await? {
+                    if let Some(recipe) = target.recipe(recipe, frozen.accepted.reasoning_connection()).await? {
                         builder.append_recipe(&recipe).await?;
                     }
                 }
@@ -531,8 +531,7 @@ impl DriverModel {
                 &reader,
                 view,
                 &model,
-                ReplayTarget::new(&model, frozen.operation),
-                frozen.operation,
+                self.replay_target(&model, frozen.operation),
                 baseline,
                 &checkpoint,
                 compacted,
@@ -687,7 +686,6 @@ impl DriverModel {
         view: &RunView,
         model: &maka_agent_engine::PreparedModel,
         target: ReplayTarget<'_>,
-        operation: ModelOperation,
         baseline: &ContentRef,
         checkpoint: &str,
         compacted: &CompactedContext,
@@ -779,13 +777,7 @@ impl DriverModel {
             let Some(prompt_bytes) = seed_builder.prefix_snapshot_bytes().await else {
                 return Ok(None);
             };
-            let target_digest = maka_agent_engine::digest(&(
-                target.model,
-                target.codex,
-                &model.provider.kind,
-                operation,
-                false,
-            ))?;
+            let target_digest = target.digest()?;
             let pinned = self.pinned_digest(Some(baseline))?;
             let stable_when_sealed = capture_view
                 .tools

@@ -317,6 +317,7 @@ pub struct RunReplayStep {
     pub protocol: String,
     pub protocol_version: u32,
     pub purpose: maka_agent_facts::context::ModelPurpose,
+    pub binding: maka_agent_facts::execution::ModelBinding,
     pub model_id: String,
     pub steering: Vec<ContentRef>,
     pub frozen_bytes: Option<Vec<u8>>,
