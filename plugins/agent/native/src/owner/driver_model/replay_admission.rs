@@ -19,16 +19,41 @@
 
 use maka_agent_engine::{PreparedModel, RunError, preparation};
 use maka_agent_facts::{
-    context::{CodexRequestProvenance, ModelOperation, codex_replay_allowed},
+    context::{
+        CodexRequestProvenance, ModelOperation, RequestContextEvidence, codex_replay_allowed,
+    },
+    execution::ModelBinding,
     model::{ModelPart, PlaintextReasoningReplay, TextKind, prompt_source::source::*},
 };
 use maka_model::{ProviderKind, prompt::AssistantPart};
 use std::sync::Arc;
 
+#[derive(Clone)]
+pub(in crate::owner) struct Producer {
+    binding: ModelBinding,
+    model_id: String,
+    codex: Option<CodexRequestProvenance>,
+}
+
+impl Producer {
+    pub fn new(binding: ModelBinding, model_id: String, evidence: RequestContextEvidence) -> Self {
+        Self {
+            binding,
+            model_id,
+            codex: evidence.model_context.and_then(|context| context.codex),
+        }
+    }
+
+    pub fn origin(&self) -> ReplayOrigin {
+        ReplayOrigin::observed(&self.model_id, self.codex.as_ref())
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(in crate::owner) struct ReplayTarget<'a> {
-    pub model: &'a str,
-    pub codex: Option<&'a CodexRequestProvenance>,
+    binding: &'a ModelBinding,
+    model: &'a str,
+    codex: Option<&'a CodexRequestProvenance>,
     provider: &'a ProviderKind,
     operation: ModelOperation,
     conversion: bool,
@@ -42,8 +67,13 @@ enum Reasoning {
 }
 
 impl<'a> ReplayTarget<'a> {
-    pub fn new(model: &'a PreparedModel, operation: ModelOperation) -> Self {
+    pub fn new(
+        binding: &'a ModelBinding,
+        model: &'a PreparedModel,
+        operation: ModelOperation,
+    ) -> Self {
         Self {
+            binding,
             model: &model.provider.model,
             codex: model
                 .context
@@ -58,6 +88,25 @@ impl<'a> ReplayTarget<'a> {
     pub fn converting(mut self) -> Self {
         self.conversion = self.operation == ModelOperation::CodexCompaction && self.codex.is_some();
         self
+    }
+
+    pub fn digest(self) -> Result<String, RunError> {
+        maka_agent_engine::digest(&(
+            &self.binding.host_root_id,
+            &self.binding.connection_id,
+            self.model,
+            self.codex,
+            self.provider,
+            self.operation,
+            self.conversion,
+        ))
+    }
+
+    /// Only the service that encrypted reasoning can read it.
+    fn rejects_reasoning_from(self, producer: Option<&ModelBinding>) -> bool {
+        matches!(self.provider, ProviderKind::OpenaiResponses)
+            && self.codex.is_none()
+            && !producer.is_some_and(|producer| producer.same_connection(self.binding))
     }
 
     pub fn encrypted_allowed(self, model: &str, source: Option<&CodexRequestProvenance>) -> bool {
@@ -76,7 +125,13 @@ impl<'a> ReplayTarget<'a> {
             )
     }
 
-    fn reasoning(self, model: &str, source: Option<&CodexRequestProvenance>) -> Reasoning {
+    fn reasoning(self, producer: Option<&Producer>) -> Reasoning {
+        if self.rejects_reasoning_from(producer.map(|producer| &producer.binding)) {
+            return Reasoning::Omit;
+        }
+        let (model, source) = producer.map_or(("", None), |producer| {
+            (producer.model_id.as_str(), producer.codex.as_ref())
+        });
         if (self.codex.is_none() && source.is_none()) || self.encrypted_allowed(model, source) {
             return Reasoning::Original;
         }
@@ -100,8 +155,7 @@ impl<'a> ReplayTarget<'a> {
     pub fn part(
         self,
         part: &ModelPart,
-        model: &str,
-        source: Option<&CodexRequestProvenance>,
+        producer: Option<&Producer>,
     ) -> Result<Option<AssistantPart>, RunError> {
         let mut projected = preparation::assistant_part(part)?;
         if let ModelPart::Text {
@@ -109,7 +163,7 @@ impl<'a> ReplayTarget<'a> {
             ..
         } = part
         {
-            match self.reasoning(model, source) {
+            match self.reasoning(producer) {
                 Reasoning::Original => {}
                 Reasoning::Omit => return Ok(None),
                 Reasoning::Plaintext => {
@@ -126,7 +180,11 @@ impl<'a> ReplayTarget<'a> {
     }
 
     /// New requests use each opaque leaf's producer, never the enclosing request's certificate.
-    pub async fn recipe(self, recipe: MessageRecipe) -> Result<Option<MessageRecipe>, RunError> {
+    pub async fn recipe(
+        self,
+        recipe: MessageRecipe,
+        producer: Option<&ModelBinding>,
+    ) -> Result<Option<MessageRecipe>, RunError> {
         let MessageRecipe::Assistant {
             content,
             provider_options,
@@ -139,6 +197,7 @@ impl<'a> ReplayTarget<'a> {
             operation: self.operation,
             conversion: self.conversion,
             incompatible: self.incompatible(),
+            rejects_reasoning: self.rejects_reasoning_from(producer),
         };
         let mut len = 0usize;
         let mut cursor = content.open(0);
@@ -166,6 +225,7 @@ struct RecipeAdmission {
     operation: ModelOperation,
     conversion: bool,
     incompatible: Reasoning,
+    rejects_reasoning: bool,
 }
 impl RecipeAdmission {
     fn decide(self, origin: ReplayOrigin) -> (Reasoning, bool) {
@@ -221,6 +281,7 @@ fn admitted_recipe(
             }
             Some(AssistantRecipe::CodexCompaction { item })
         }
+        AssistantRecipe::Reasoning { .. } if admission.rejects_reasoning => None,
         AssistantRecipe::Reasoning {
             text,
             provider_options,
@@ -367,4 +428,54 @@ pub(in crate::owner) fn current_context(
             serde_json::to_value(&context).map_err(RunError::Json)?,
         );
     Ok(context)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use maka_agent_facts::model::prompt_source::source::generated::{GeneratedRecipes, text};
+
+    fn binding(connection: &str) -> ModelBinding {
+        ModelBinding {
+            host_root_id: None,
+            connection_id: connection.into(),
+            connection_slug: connection.into(),
+            model: "model".into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn frozen_reasoning_needs_a_known_producer_on_the_same_connection() {
+        let here = binding("here");
+        let target = ReplayTarget {
+            binding: &here,
+            model: "model",
+            codex: None,
+            provider: &ProviderKind::OpenaiResponses,
+            operation: ModelOperation::Inference,
+            conversion: false,
+        };
+        let there = binding("there");
+        for (producer, kept) in [(Some(&here), 2), (Some(&there), 1), (None, 1)] {
+            let recipe = MessageRecipe::Assistant {
+                content: Arc::new(GeneratedRecipes::new(vec![
+                    AssistantRecipe::Reasoning {
+                        text: text("thinking"),
+                        provider_options: None,
+                    },
+                    AssistantRecipe::Text {
+                        text: text("answer"),
+                        provider_options: None,
+                    },
+                ])),
+                provider_options: None,
+            };
+            let Some(MessageRecipe::Assistant { content, .. }) =
+                target.recipe(recipe, producer).await.unwrap()
+            else {
+                panic!("the answer is always kept");
+            };
+            assert_eq!(content.len(), kept);
+        }
+    }
 }

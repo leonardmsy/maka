@@ -2019,7 +2019,7 @@ impl DriverModel {
             } else {
                 ModelOperation::Inference
             };
-            let target = ReplayTarget::new(model, operation);
+            let target = self.replay_target(model, operation);
             let target = if conversion {
                 target.converting()
             } else {
@@ -2127,15 +2127,7 @@ impl DriverModel {
                         && view.external.is_none()
                         && view.replans.is_empty();
                     let target_digest = prompt_prefix_eligible
-                        .then(|| {
-                            maka_agent_engine::digest(&(
-                                target.model,
-                                target.codex,
-                                &model.provider.kind,
-                                operation,
-                                conversion,
-                            ))
-                        })
+                        .then(|| target.digest())
                         .transpose()?;
                     let prefetched_slice = prefetched_delta
                         .as_ref()
@@ -2328,15 +2320,7 @@ impl DriverModel {
                         && view.external.is_none()
                         && view.replans.is_empty();
                     let target_digest = prompt_prefix_eligible
-                        .then(|| {
-                            maka_agent_engine::digest(&(
-                                target.model,
-                                target.codex,
-                                &model.provider.kind,
-                                operation,
-                                conversion,
-                            ))
-                        })
+                        .then(|| target.digest())
                         .transpose()?;
                     let prefetched_slice = prefetched_delta
                         .as_ref()
@@ -3482,6 +3466,14 @@ impl DriverModel {
         }
         Ok(())
     }
+    fn replay_target<'a>(
+        &'a self,
+        model: &'a maka_agent_engine::PreparedModel,
+        operation: ModelOperation,
+    ) -> ReplayTarget<'a> {
+        ReplayTarget::new(&self.source.accepted.binding, model, operation)
+    }
+
     async fn append_frozen_base(
         &self,
         target: ReplayTarget<'_>,
@@ -3504,7 +3496,9 @@ impl DriverModel {
                 if !matches!(
                     recipe,
                     maka_agent_facts::model::prompt_source::source::MessageRecipe::System { .. }
-                ) && let Some(recipe) = target.recipe(recipe).await?
+                ) && let Some(recipe) = target
+                    .recipe(recipe, frozen.accepted.reasoning_connection())
+                    .await?
                 {
                     messages.append_recipe(&recipe).await?;
                 }
@@ -3590,9 +3584,10 @@ impl DriverModel {
         // opaque state before ordinary inference performs replay admission.
         let cut = self.history.capture().await?;
         let target = if self.initial_switch_plan(&cut, &model).await?.is_some() {
-            ReplayTarget::new(&model, ModelOperation::CodexCompaction).converting()
+            self.replay_target(&model, ModelOperation::CodexCompaction)
+                .converting()
         } else {
-            ReplayTarget::new(&model, ModelOperation::Inference)
+            self.replay_target(&model, ModelOperation::Inference)
         };
         let mut messages = preparation::PromptBuilder::new(
             self.preparation_io()?,

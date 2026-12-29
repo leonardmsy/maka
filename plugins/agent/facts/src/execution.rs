@@ -92,6 +92,12 @@ pub struct ModelBinding {
     pub model: String,
 }
 
+impl ModelBinding {
+    pub fn same_connection(&self, other: &Self) -> bool {
+        self.host_root_id == other.host_root_id && self.connection_id == other.connection_id
+    }
+}
+
 /// Actual Host-composed instructions admitted with this execution, not a
 /// pointer to mutable root settings or a replacement for conversation history.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

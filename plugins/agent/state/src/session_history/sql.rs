@@ -3412,6 +3412,7 @@ pub(super) fn runs_replay_batch(
                     protocol: spec.protocol,
                     protocol_version: spec.protocol_version,
                     purpose: spec.accounting.purpose,
+                    binding: spec.accounting.binding,
                     model_id: spec.accounting.model_id,
                     steering: spec.steering,
                     frozen_bytes,

@@ -2853,6 +2853,109 @@ async fn prompt_handoffs_retains_over_64_sessions_and_sweeps_evicted_handles() {
         .unwrap();
 }
 
+#[tokio::test]
+async fn encrypted_reasoning_returns_only_to_the_connection_that_produced_it() {
+    let sent = Arc::new(StdMutex::new(Vec::<Value>::new()));
+    let requests = sent.clone();
+    let mock = MockAiBuilder::new()
+        .handler_fn(move |req: &NormalizedRequest, _ctx| {
+            let mut requests = requests.lock().unwrap();
+            let turn = requests.len();
+            requests.push(req.raw_body.clone());
+            TurnPlan::new()
+                .push_reasoning_encrypted("thinking", format!("reasoning {turn}"))
+                .push_text(format!("answer {turn}"))
+                .finish(FinishReason::Stop)
+        })
+        .start()
+        .await
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let ws_path = dir.path().join("ws");
+    std::fs::create_dir_all(&ws_path).unwrap();
+    let connection = |slug| {
+        let settings = json!({
+            "contextWindow": 128_000,
+            "codeMode": false,
+            "apiProtocol": "openai-responses"
+        });
+        ProtocolConnectionSpec {
+            slug,
+            provider: "openai-responses-compatible",
+            default_model: "small",
+            models: vec![("small", settings.clone()), ("large", settings)],
+        }
+    };
+    let ids = setup_protocol_connections(
+        dir.path(),
+        &mock.base_url(),
+        &[connection("first"), connection("second")],
+    )
+    .await;
+    let (first, second) = (&ids[0], &ids[1]);
+    let backend =
+        |id: &String, model| json!({"kind": "model", "connectionId": id, "modelId": model});
+
+    let (opened, _) = open_host(dir.path(), &ws_path, None).await;
+    let created = mutate(
+        &opened.services,
+        "create",
+        json!({
+            "title": "Moving chat",
+            "automaticTitle": false,
+            "labels": [],
+            "tools": [],
+            "workspace": {"kind": "directory", "path": ws_path.to_string_lossy()},
+            "backend": backend(first, "small")
+        }),
+    )
+    .await;
+    let session_id = created["session"]["id"].as_str().unwrap();
+    for backend in [
+        backend(first, "small"),
+        backend(first, "large"),
+        backend(second, "small"),
+        backend(first, "small"),
+    ] {
+        let message = mutate(
+            &opened.services,
+            "send",
+            json!({"sessionId": session_id, "message": "Go on", "backend": backend}),
+        )
+        .await;
+        wait_run(
+            &opened.services,
+            session_id,
+            message["messageId"].as_str().unwrap(),
+        )
+        .await;
+    }
+    close_opened_host(opened).await;
+
+    let sent = std::mem::take(&mut *sent.lock().unwrap());
+    let replayed: Vec<Vec<&str>> = sent.iter().map(encrypted_reasoning).collect();
+    assert_eq!(
+        replayed,
+        [
+            vec![],
+            vec!["reasoning 0"],
+            vec![],
+            vec!["reasoning 0", "reasoning 1"]
+        ]
+    );
+    let last = sent[3]["input"].to_string();
+    assert!((0..3).all(|turn| last.contains(&format!("answer {turn}"))));
+}
+
+fn encrypted_reasoning(request: &Value) -> Vec<&str> {
+    request["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|item| item["encrypted_content"].as_str())
+        .collect()
+}
+
 /// Copies a Codex chat into Maka, sends one more message there and returns the request that
 /// the provider gets for it.
 async fn continue_codex_chat(rows: &[Value], provider: &str, protocol: &str) -> Value {
@@ -2975,6 +3078,12 @@ async fn imported_custom_calls_are_sent_as_custom_calls() {
             })),
             item(json!({"type": "custom_tool_call_output", "call_id": "list", "output": "a.txt"})),
             item(json!({
+                "type": "reasoning",
+                "id": "rs_1",
+                "summary": [],
+                "encrypted_content": "made elsewhere"
+            })),
+            item(json!({
                 "type": "function_call",
                 "call_id": "read",
                 "name": "read_file",
@@ -2986,6 +3095,7 @@ async fn imported_custom_calls_are_sent_as_custom_calls() {
         "openai-responses",
     )
     .await;
+    assert!(encrypted_reasoning(&request).is_empty());
     let calls: Vec<Value> = request["input"]
         .as_array()
         .unwrap()

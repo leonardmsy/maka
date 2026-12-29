@@ -409,6 +409,14 @@ fn sample_accepted_model() -> AcceptedModel {
     .expect("valid AcceptedModel JSON")
 }
 
+#[test]
+fn only_responses_prompts_name_the_producer_of_their_reasoning() {
+    let mut accepted = sample_accepted_model();
+    assert!(accepted.reasoning_connection() == Some(&accepted.binding));
+    accepted.route.protocol = maka_model::ProviderKind::OpenaiChatCompletions;
+    assert!(accepted.reasoning_connection().is_none());
+}
+
 fn sample_source_revision(kind: SourceKind, name: &str) -> SourceRevision {
     SourceRevision {
         kind,

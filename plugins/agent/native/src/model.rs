@@ -124,9 +124,17 @@ impl AcceptedModel {
         &self.thinking_levels
     }
 
+    /// Prompts of other protocols can hold reasoning from any connection.
+    pub(crate) fn reasoning_connection(&self) -> Option<&ModelBinding> {
+        matches!(
+            self.route.protocol,
+            maka_agent_facts::model::request::ProviderKind::OpenaiResponses
+        )
+        .then_some(&self.binding)
+    }
+
     pub(crate) fn same_execution_route(&self, current: &Self) -> bool {
-        self.binding.host_root_id == current.binding.host_root_id
-            && self.binding.connection_id == current.binding.connection_id
+        self.binding.same_connection(&current.binding)
             && self.binding.model == current.binding.model
             && self.provider == current.provider
             && self.route == current.route

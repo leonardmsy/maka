@@ -580,10 +580,7 @@ pub(super) struct ReplayStep {
     pub steering: Vec<ContentRef>,
     pub notifications: Vec<FrozenNotification>,
     pub recovered_cells: Vec<FrozenCellKnowledge>,
-    pub producer: Option<(
-        String,
-        Option<maka_agent_facts::context::CodexRequestProvenance>,
-    )>,
+    pub producer: Option<super::replay_admission::Producer>,
 }
 
 pub(super) struct ReplayedTool {
@@ -1138,11 +1135,11 @@ impl DriverModel {
             (Vec::new(), Vec::new())
         };
         let producer = if let Some(bytes) = &step.provenance_bytes {
-            let evidence: maka_agent_facts::context::RequestContextEvidence =
-                serde_json::from_slice(bytes).map_err(RunError::Json)?;
-            Some((
+            let evidence = serde_json::from_slice(bytes).map_err(RunError::Json)?;
+            Some(super::replay_admission::Producer::new(
+                step.binding.clone(),
                 step.model_id.clone(),
-                evidence.model_context.and_then(|context| context.codex),
+                evidence,
             ))
         } else {
             None

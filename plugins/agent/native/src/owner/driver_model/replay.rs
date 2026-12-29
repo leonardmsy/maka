@@ -17,6 +17,7 @@
  * under the License.
  */
 
+use super::replay_admission::Producer;
 use super::replay_cache::{ReplayStep, ReplayedTool};
 use super::{
     DriverModel, FrozenCellKnowledge, HistorySource, ReplayedTail, extend_observation,
@@ -25,10 +26,10 @@ use super::{
 use futures_util::future::BoxFuture;
 use maka_agent_engine::{RunError, preparation};
 use maka_agent_facts::{
-    context::{CodexRequestProvenance, ModelPurpose},
+    context::ModelPurpose,
     durable::{AcceptedResult, Fact, ModelAttemptId, RecordedFact, StepId, ToolDecision, ToolKey},
     execution::SystemPrompt,
-    model::{ModelPart, ModelToolCall, prompt::Message, prompt_source::source::ReplayOrigin},
+    model::{ModelPart, ModelToolCall, prompt::Message},
     operation::RecordedOperationReply,
     tool_call::ToolRejection,
     tool_output::AcceptedToolResult,
@@ -46,11 +47,6 @@ struct AssistantBatch {
     producer: Option<Producer>,
     tool_outputs: Vec<Message>,
     last_emitted_attempt: Option<ModelAttemptId>,
-}
-
-struct Producer {
-    model_id: String,
-    codex: Option<CodexRequestProvenance>,
 }
 
 impl AssistantBatch {
@@ -96,7 +92,7 @@ impl AssistantBatch {
                             content: parts,
                             provider_options: None,
                         },
-                        ReplayOrigin::observed(&producer.model_id, producer.codex.as_ref()),
+                        producer.origin(),
                     )
                     .await
                 }
@@ -419,31 +415,26 @@ impl<'a, 'source> TailReplay<'a, 'source> {
                                     "reasoning lost its producing step".into(),
                                 )
                             })?;
-                            if let Some((model_id, codex)) = step_cache
+                            if let Some(producer) = step_cache
                                 .get(step)
                                 .and_then(|cached| cached.producer.clone())
                             {
-                                assistant.producer = Some(Producer { model_id, codex });
+                                assistant.producer = Some(producer);
                             } else {
                                 let request = reader.request(view.run, *step).await?;
-                                let evidence: maka_agent_facts::context::RequestContextEvidence =
-                                    reader.decode(view.run, &request.provenance).await?;
-                                let codex =
-                                    evidence.model_context.and_then(|context| context.codex);
+                                let evidence = reader.decode(view.run, &request.provenance).await?;
+                                let producer = Producer::new(
+                                    request.accounting.binding,
+                                    request.accounting.model_id,
+                                    evidence,
+                                );
                                 if let Some(cached) = step_cache.get_mut(step) {
-                                    cached.producer =
-                                        Some((request.accounting.model_id.clone(), codex.clone()));
+                                    cached.producer = Some(producer.clone());
                                 }
-                                assistant.producer = Some(Producer {
-                                    model_id: request.accounting.model_id,
-                                    codex,
-                                });
+                                assistant.producer = Some(producer);
                             }
                         }
-                        let producer = assistant.producer.as_ref().expect("loaded batch producer");
-                        if let Some(part) =
-                            target.part(part, &producer.model_id, producer.codex.as_ref())?
-                        {
+                        if let Some(part) = target.part(part, assistant.producer.as_ref())? {
                             assistant.parts.push(part);
                         }
                     } else if let Some(part) = preparation::assistant_part(part)? {

@@ -43,8 +43,7 @@ impl Calibration {
         route: &str,
         checkpoint: Option<&str>,
     ) -> Option<Self> {
-        (sample.binding.host_root_id == binding.host_root_id
-            && sample.binding.connection_id == binding.connection_id
+        (sample.binding.same_connection(binding)
             && sample.binding.model == binding.model
             && sample.model_id == model
             && sample.route_identity == route
