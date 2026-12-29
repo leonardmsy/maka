@@ -20,15 +20,11 @@
 use super::{
     Chat,
     attachments::Attachments,
-    session_messages,
     turn::{Body, Message, Prompt, Shown, Turn},
 };
 use crate::{
     Error, ExactContent, ExactMessage, ExactPart, ExactSink, ExactTranscript,
-    exact::{
-        content::Interrupted,
-        rows::{Evidence, Row},
-    },
+    exact::rows::{Evidence, Row},
 };
 use maka_agent_facts::{history_snapshot::ImportedTurnOrdinal, import::Source};
 use maka_capabilities::filesystem::ReadDirectory;
@@ -41,20 +37,21 @@ impl Chat {
         session_id: &str,
         sink: &mut dyn ExactSink,
     ) -> Result<ExactTranscript, Error> {
-        let attachments = Attachments::new(directory, &self.artifacts)?;
+        let attachments = Attachments::new(directory, &self.artifacts, &self.offloaded)?;
         let mut evidence = Evidence::new(sink);
         for (name, table) in [
             ("session_metadata", &self.session),
-            (session_messages::CHUNKS, &self.chunks),
+            (self.store.extra_table, &self.extra_rows),
             ("artifact_records", &self.artifacts),
+            ("context_refs", &self.offloaded),
         ] {
             for row in Row::all(table) {
                 evidence.record(name, row, vec![]).await?;
             }
         }
-        let (rows, chunks) = (self.rows, self.chunks);
+        let (rows, extra_rows) = (self.rows, self.extra_rows);
         let (rows, turns) = tokio::task::spawn_blocking(move || {
-            let turns = Turn::group(session_messages::read(&rows, &chunks)?);
+            let turns = Turn::group((self.store.read)(&rows, &extra_rows)?);
             Ok::<_, Error>((rows, turns))
         })
         .await??;
@@ -78,7 +75,7 @@ impl Chat {
                     });
                 }
                 let row = Row::new(&rows.columns, &rows.rows[turn_row.row]);
-                evidence.record("session_messages", row, messages).await?;
+                evidence.record(self.store.table, row, messages).await?;
             }
         }
         Ok(ExactTranscript {
@@ -120,9 +117,11 @@ async fn parts(body: Body, attachments: &Attachments) -> Result<Vec<ExactPart>, 
                 projection,
             }]
         }
-        Body::Interrupted { call_id, name } => {
-            vec![Interrupted::Unknown.tool_return(call_id, name)]
-        }
+        Body::Interrupted {
+            call_id,
+            name,
+            reason,
+        } => vec![reason.tool_return(call_id, name)],
     })
 }
 

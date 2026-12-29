@@ -17,7 +17,7 @@
  * under the License.
  */
 
-use super::turn::Attachment;
+use super::turn::{Attachment, StoredFile};
 use crate::{Error, ExactContent, ExactMedia, MediaBody, exact::rows::Row};
 use maka_capabilities::filesystem::{
     OpenFile, ReadDirectory, ReadError, Symlinks, database::Table,
@@ -27,27 +27,28 @@ use std::{collections::HashMap, io::ErrorKind};
 pub(super) struct Attachments {
     directory: ReadDirectory,
     artifacts: HashMap<String, String>,
+    offloaded: HashMap<String, String>,
 }
 
 impl Attachments {
-    pub fn new(directory: ReadDirectory, artifacts: &Table) -> Result<Self, Error> {
-        let artifacts = Row::all(artifacts)
-            .map(|row| {
-                let path = format!("artifacts/{}", row.text("relative_path")?);
-                Ok((row.text("artifact_id")?.into(), path))
-            })
-            .collect::<Result<_, Error>>()?;
+    pub fn new(
+        directory: ReadDirectory,
+        artifacts: &Table,
+        offloaded: &Table,
+    ) -> Result<Self, Error> {
         Ok(Self {
             directory,
-            artifacts,
+            artifacts: paths(artifacts, "artifact_id", "relative_path", "artifacts")?,
+            offloaded: paths(offloaded, "ref_id", "path", "context-offload-values")?,
         })
     }
 
     pub async fn open(&self, attachment: Attachment) -> Result<ExactContent, Error> {
-        let path = attachment
-            .artifact
-            .as_ref()
-            .and_then(|id| self.artifacts.get(id));
+        let path = match &attachment.file {
+            Some(StoredFile::Artifact(id)) => self.artifacts.get(id),
+            Some(StoredFile::Offloaded(id)) => self.offloaded.get(id),
+            None => None,
+        };
         let missing = || Ok(ExactContent::Text(format!("[{}]", attachment.name)));
         let Some(path) = path else {
             return missing();
@@ -70,4 +71,18 @@ impl Attachments {
             Err(error) => Err(error.into()),
         }
     }
+}
+
+fn paths(
+    table: &Table,
+    id: &str,
+    path: &str,
+    folder: &str,
+) -> Result<HashMap<String, String>, Error> {
+    Row::all(table)
+        .map(|row| {
+            let path = format!("{folder}/{}", row.text(path)?);
+            Ok((row.text(id)?.into(), path))
+        })
+        .collect()
 }

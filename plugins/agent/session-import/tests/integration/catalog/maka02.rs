@@ -17,7 +17,7 @@
  * under the License.
  */
 
-//! The SQL file holds a chat that the old app wrote itself.
+//! The SQL files hold chats that the old apps wrote themselves.
 use super::{DatabaseSource, Records, owner, query};
 use maka_agent_facts::{
     history_snapshot::HistoricalRole,
@@ -36,9 +36,13 @@ use serde_json::{Value, json};
 use std::{collections::BTreeSet, path::PathBuf};
 
 const V0_1: &str = include_str!("maka02/0.1.11.sql");
+const V0_2: &str = include_str!("maka02/0.2.2.sql");
+const V0_2_OFFLOAD: &str = include_str!("maka02/0.2.2-offload.sql");
 const CHAT_OF_0_1: &str = "a412a4a6-c946-4a42-ae06-ba654b95d822";
+const CHAT_OF_0_2: &str = "26464e76-acca-4c24-9925-8ec3ff87dcc1";
 const IMAGE_OF_0_1: &str =
     "artifacts/a412a4a6-c946-4a42-ae06-ba654b95d822/0e92f9f0-815b-468d-8c72-de8abe8d591d-red.png";
+const IMAGE_OF_0_2: &str = "context-offload-values/sha256/57/57cda64cead0869cd5f90dfebb024f4bd9a922aaea91d513de6fa3e949d88921";
 
 /// A data folder of the old app.
 struct Old {
@@ -75,7 +79,7 @@ impl Old {
     }
 
     fn empty() -> Self {
-        let schema: Vec<_> = V0_1
+        let schema: Vec<_> = V0_2
             .lines()
             .filter(|line| line.starts_with("CREATE"))
             .collect();
@@ -284,16 +288,19 @@ fn file(media: &maka_session_import::ExactMedia) -> Value {
     json!({"file": media.name, "type": media.mime_type, "bytes": file.info().length})
 }
 
-fn listing() -> Value {
-    json!({
-        "cmd": "echo hello; ls", "cwd": "/work", "exitCode": 0, "kind": "terminal",
-        "status": "completed",
+fn listing(command: Option<&str>) -> Value {
+    let mut result = json!({
+        "cwd": "/work", "exitCode": 0, "kind": "terminal", "status": "completed",
         "output": {
             "latestStream": "stdout", "mode": "pipes", "redacted": false, "stderr": "",
             "stderrTruncated": false, "stdout": "hello\nparser.py\nred.png\n",
             "stdoutTruncated": false,
         },
-    })
+    });
+    if let Some(command) = command {
+        result["cmd"] = json!(command);
+    }
+    result
 }
 
 /// Reads messages of the turn `t` as 0.1 stored them, one row each.
@@ -329,40 +336,55 @@ fn store(old: &Old, messages: Value) {
 }
 
 #[tokio::test]
-async fn reads_a_chat_of_0_1() {
+async fn reads_a_chat_of_0_1_alike_before_and_after_the_update_to_0_2() {
     let old = Old::new(V0_1);
     old.file(IMAGE_OF_0_1, b"image");
-    old.execute("runtime.sqlite", "DROP TABLE session_message_chunks");
-    let chat = old.read(CHAT_OF_0_1).await.unwrap();
-    assert_eq!(chat.title, "Is the parser fine?");
-    assert_eq!(chat.cwd.as_deref(), Some("/work"));
-    assert_eq!(
-        chat.archived_tables,
-        ["session_metadata", "artifact_records", "session_messages"]
+    let after = old.read(CHAT_OF_0_1).await.unwrap();
+    old.execute(
+        "runtime.sqlite",
+        "DROP TABLE runtime_legacy_invocation_openings\nDROP TABLE session_message_chunks",
     );
-    assert!(chat.times.iter().all(Option::is_some));
+    let before = old.read(CHAT_OF_0_1).await.unwrap();
     assert_eq!(
-        chat.messages,
+        after.archived_tables,
         [
-            json!(["user", "Is the parser fine?"]),
-            json!([
-                "assistant",
-                {"thinking": "The user wants the parser fixed. Look first."},
-                "I will read the parser.",
-                {"maka02_0_0_0": {"Read": {"path": "/work/parser.py"}}},
-                {"maka02_0_0_1": {"Read": {"path": "/work/red.png"}}},
-            ]),
-            json!(["tool", "maka02_0_0_0", {"content": "def parse(x):\n    return x\n"}]),
-            json!(["tool", "maka02_0_0_1", {"file": "image", "type": "image/png", "bytes": 5}]),
-            json!([
-                "assistant",
-                {"thinking": "Now run it."},
-                {"maka02_0_1_0": {"Bash": {"command": "echo hello; ls"}}},
-            ]),
-            json!(["tool", "maka02_0_1_0", listing()]),
-            json!(["assistant", "The parser is fine.\n\nIt returns its input."]),
+            "session_metadata",
+            "runtime_legacy_invocation_openings",
+            "artifact_records",
+            "runtime_events"
         ]
     );
+    assert_eq!(
+        before.archived_tables,
+        ["session_metadata", "artifact_records", "session_messages"]
+    );
+    for chat in [after, before] {
+        assert_eq!(chat.title, "Is the parser fine?");
+        assert_eq!(chat.cwd.as_deref(), Some("/work"));
+        assert!(chat.times.iter().all(Option::is_some));
+        assert_eq!(
+            chat.messages,
+            [
+                json!(["user", "Is the parser fine?"]),
+                json!([
+                    "assistant",
+                    {"thinking": "The user wants the parser fixed. Look first."},
+                    "I will read the parser.",
+                    {"maka02_0_0_0": {"Read": {"path": "/work/parser.py"}}},
+                    {"maka02_0_0_1": {"Read": {"path": "/work/red.png"}}},
+                ]),
+                json!(["tool", "maka02_0_0_0", {"content": "def parse(x):\n    return x\n"}]),
+                json!(["tool", "maka02_0_0_1", {"file": "image", "type": "image/png", "bytes": 5}]),
+                json!([
+                    "assistant",
+                    {"thinking": "Now run it."},
+                    {"maka02_0_1_0": {"Bash": {"command": "echo hello; ls"}}},
+                ]),
+                json!(["tool", "maka02_0_1_0", listing(Some("echo hello; ls"))]),
+                json!(["assistant", "The parser is fine.\n\nIt returns its input."]),
+            ]
+        );
+    }
 }
 
 #[tokio::test]
@@ -531,8 +553,6 @@ async fn keeps_what_a_prompt_refers_to() {
     );
 }
 
-const UNKNOWN: &str = "TOOL_OUTCOME_UNKNOWN: The session was interrupted. The tool may have run, but its result was not recorded.";
-
 #[tokio::test]
 async fn tells_who_wrote_a_prompt_and_how_a_call_ended() {
     let messages = stored(json!([
@@ -682,4 +702,368 @@ async fn pages_through_chats_and_keeps_a_damaged_one() {
         .await;
     assert_eq!(ids(&page), ["first", "archived", "damaged"]);
     assert!(page.entries[1].archived);
+}
+
+const NOT_STARTED: &str = "TOOL_NOT_STARTED: The session was interrupted before the tool started.";
+const UNKNOWN: &str = "TOOL_OUTCOME_UNKNOWN: The session was interrupted. The tool may have run, but its result was not recorded.";
+
+#[tokio::test]
+async fn reads_a_chat_of_0_2_with_what_the_model_saw() {
+    let old = Old::new(V0_2);
+    let expected = |image: Value| {
+        [
+            json!(["user", "Fix the parser please"]),
+            json!([
+                "assistant",
+                {"thinking": "The user wants the parser fixed. Look first."},
+                "I will read the parser.",
+                {"maka02_0_0_0": {"Read": {"path": "/work/parser.py"}}},
+                {"maka02_0_0_1": {"Read": {"path": "/work/red.png"}}},
+            ]),
+            json!(["tool", "maka02_0_0_0", {
+                "content": "def parse(x):\n    return x\n",
+                "next": null, "offset": 0, "returnedLines": 3, "totalLines": 3,
+            }]),
+            json!(["tool", "maka02_0_0_1", image]),
+            json!([
+                "assistant",
+                {"thinking": "Now run it."},
+                {"maka02_0_1_0": {"Bash": {"command": "echo hello; ls"}}},
+            ]),
+            json!(["tool", "maka02_0_1_0", listing(None)]),
+            json!(["assistant", "The parser is fine.\n\nIt returns its input."]),
+            json!(["user", "And a second question"]),
+            json!(["assistant", "Second answer."]),
+        ]
+    };
+    let without_the_database = old.read(CHAT_OF_0_2).await.unwrap();
+    assert_eq!(without_the_database.messages, expected(json!("[image]")));
+
+    old.execute("context-offload.sqlite", V0_2_OFFLOAD);
+    let without_the_file = old.read(CHAT_OF_0_2).await.unwrap();
+    assert_eq!(without_the_file.messages, expected(json!("[image]")));
+
+    old.file(IMAGE_OF_0_2, b"image");
+    let complete = old.read(CHAT_OF_0_2).await.unwrap();
+    assert_eq!(
+        complete.messages,
+        expected(json!({"file": "image", "type": "image/png", "bytes": 5}))
+    );
+    assert_eq!(
+        complete.archived_tables,
+        ["session_metadata", "context_refs", "runtime_events"]
+    );
+}
+
+/// Reads events of the turn `t` and the run `r`, unless they name others.
+async fn logged(events: Value) -> Vec<Value> {
+    let old = Old::empty();
+    old.session("chat", 1, None, json!({"transcriptLedgerVersion": 1}));
+    let Value::Array(events) = events else {
+        panic!("events come in a list");
+    };
+    for (mut event, ordinal) in events.into_iter().zip(1..) {
+        let id = format!("e{ordinal}");
+        let fields = event.as_object_mut().unwrap();
+        fields.insert("id".into(), json!(id));
+        fields.insert("ts".into(), json!(ordinal));
+        fields.entry("runId").or_insert(json!("r"));
+        fields.entry("turnId").or_insert(json!("t"));
+        old.insert(
+            "runtime_events",
+            "event_id,session_id,invocation_id,run_id,turn_id,event_seq,event_kind,payload_json,committed_at",
+            vec![
+                text(&id),
+                text("chat"),
+                text(""),
+                text(""),
+                text(""),
+                Cell::Integer(ordinal),
+                text(""),
+                text(&event.to_string()),
+                Cell::Integer(ordinal),
+            ],
+        );
+        old.insert(
+            "runtime_session_event_ordinals",
+            "session_id,ordinal,event_id",
+            vec![text("chat"), Cell::Integer(ordinal), text(&id)],
+        );
+    }
+    old.read("chat").await.unwrap().messages
+}
+
+fn opened(source: &str, lineage: Value) -> Value {
+    json!({"role": "system", "content": {
+        "kind": "invocation_opened", "source": {"kind": source}, "lineage": lineage,
+    }})
+}
+fn asked(text: &str) -> Value {
+    json!({"role": "user", "content": {"kind": "text", "text": text}})
+}
+fn said(step: &str, text: &str) -> Value {
+    json!({"role": "model", "refs": {"providerEventId": step}, "content": {"kind": "text", "text": text}})
+}
+fn thought(step: &str, text: &str) -> Value {
+    json!({"role": "model", "refs": {"providerEventId": step}, "content": {"kind": "thinking", "text": text}})
+}
+fn called(step: &str, id: &str) -> Value {
+    json!({"role": "model", "refs": {"stepId": step}, "content": {
+        "kind": "function_call", "id": id, "name": "Bash", "args": {},
+    }})
+}
+fn returned(id: &str, text: &str) -> Value {
+    json!({"role": "tool", "content": {
+        "kind": "function_response", "id": id, "name": "Bash",
+        "result": {"kind": "text", "text": text},
+    }})
+}
+fn with(mut event: Value, pointer: [&str; 2], value: Value) -> Value {
+    event[pointer[0]][pointer[1]] = value;
+    event
+}
+fn of(run: &str, turn: &str, mut event: Value) -> Value {
+    event["runId"] = json!(run);
+    event["turnId"] = json!(turn);
+    event
+}
+
+#[tokio::test]
+async fn says_that_a_call_did_not_start_only_if_0_2_recorded_starts() {
+    let messages = logged(json!([
+        with(
+            opened("fresh", json!({})),
+            ["actions", "runtimeProtocol"],
+            json!({"toolBoundary": "t1"}),
+        ),
+        called("s", "a"),
+        called("s", "b"),
+        {"role": "system", "actions": {"toolDispatch": {"providerToolCallId": "b"}}},
+        with(
+            called("s", "c"),
+            ["content", "providerExecuted"],
+            json!(true)
+        ),
+        of("untracked", "t", opened("fresh", json!({}))),
+        of("untracked", "t", called("s", "d")),
+    ]))
+    .await;
+    assert_eq!(
+        messages,
+        [
+            json!(["assistant", {"maka02_0_0_0": {"Bash": {}}}, {"maka02_0_0_1": {"Bash": {}}}, {"maka02_0_0_2": {"Bash": {}}}]),
+            json!(["tool", "maka02_0_0_0", "error", NOT_STARTED]),
+            json!(["tool", "maka02_0_0_1", "error", UNKNOWN]),
+            json!(["tool", "maka02_0_0_2", "error", UNKNOWN]),
+            json!(["assistant", {"maka02_0_1_0": {"Bash": {}}}]),
+            json!(["tool", "maka02_0_1_0", "error", UNKNOWN]),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn starts_a_new_answer_after_a_call() {
+    let messages = logged(json!([
+        opened("fresh", json!({})),
+        said("step", "First"),
+        thought("step", "Think"),
+        called("step", "a"),
+        returned("a", "found"),
+        thought("step", "Good"),
+        said("step", "Here"),
+        called("step", "b"),
+        asked("Wait"),
+        returned("b", "late"),
+        returned("orphan", "nothing"),
+        said("step", "Done"),
+    ]))
+    .await;
+    assert_eq!(
+        messages,
+        [
+            json!(["assistant", {"thinking": "Think"}, "First", {"maka02_0_0_0": {"Bash": {}}}]),
+            json!(["tool", "maka02_0_0_0", "found"]),
+            json!(["assistant", {"thinking": "Good"}, "Here", {"maka02_0_1_0": {"Bash": {}}}]),
+            json!(["tool", "maka02_0_1_0", "late"]),
+            json!(["user", "Wait"]),
+            json!(["assistant", "Done"]),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn follows_turns_over_runs_and_leaves_subagents_out() {
+    let messages = logged(json!([
+        opened("fresh", json!({})),
+        asked("One"),
+        of("r2", "t2", opened("fresh", json!({}))),
+        of("r2", "t2", asked("Two")),
+        of("child", "t", opened("fresh", json!({"parentRunId": "r"}))),
+        of("child", "t", said("s", "Hidden")),
+        of(
+            "helper",
+            "t",
+            opened("handoff", json!({"parentRunId": "r", "agentId": "a"}))
+        ),
+        of("helper", "t", said("s", "Hidden")),
+        called("step", "a"),
+        of("next", "t", opened("handoff", json!({"parentRunId": "r"}))),
+        of("next", "t", called("step", "a")),
+        of("next", "t", returned("a", "second")),
+        of("r2", "t2", said("s", "Bye")),
+        returned("a", "first"),
+    ]))
+    .await;
+    assert_eq!(
+        messages,
+        [
+            json!(["user", "One"]),
+            json!(["assistant", {"maka02_0_0_0": {"Bash": {}}}]),
+            json!(["tool", "maka02_0_0_0", "first"]),
+            json!(["assistant", {"maka02_0_1_0": {"Bash": {}}}]),
+            json!(["tool", "maka02_0_1_0", "second"]),
+            json!(["user", "Two"]),
+            json!(["assistant", "Bye"]),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn puts_the_text_of_a_converted_step_before_its_calls() {
+    let converted = |mut event: Value| {
+        event["refs"] = json!({"storedMessageId": "s"});
+        event
+    };
+    let messages = logged(json!([
+        opened("fresh", json!({})),
+        called("s", "a"),
+        returned("a", "found"),
+        converted(said("", "I will look.")),
+        converted(thought("", "Look")),
+    ]))
+    .await;
+    assert_eq!(
+        messages,
+        [
+            json!(["assistant", {"thinking": "Look"}, "I will look.", {"maka02_0_0_0": {"Bash": {}}}]),
+            json!(["tool", "maka02_0_0_0", "found"]),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn reads_what_only_0_2_attached_to_a_message() {
+    let card = json!({"title": "Report", "items": [
+        {"title": "Build", "facts": [{"label": "Status", "value": "green"}]},
+    ]});
+    let origin = |kind: &str| with(asked(kind), ["content", "origin"], json!({"kind": kind}));
+    let messages = logged(json!([
+        opened("fresh", json!({})),
+        origin("external_connector"),
+        origin("scheduled_task"),
+        {"role": "user", "content": {
+            "kind": "text", "text": "Check",
+            "quotes": [
+                {"text": "One", "comment": "Why?", "sourceSessionId": "other",
+                 "sourceSessionName": "Other chat", "sourceCapturedAt": 5, "sourceTruncated": true},
+                {"text": "Two", "comment": " "},
+            ],
+            "directoryReferences": [{"hostId": "local", "path": "/work"}],
+        }},
+        called("s", "a"),
+        with(returned("a", "half"), ["content", "outcome"], json!("aborted")),
+        with(said("s", "Done."), ["content", "card"], card),
+    ]))
+    .await;
+    assert_eq!(
+        messages,
+        [
+            json!(["user", "external_connector"]),
+            json!(["context", "scheduled_task"]),
+            json!(["user", {
+                "text": "Check",
+                "display_text": null,
+                "quotes": [
+                    {"text": "One", "note": "Why?", "source": {
+                        "sessionId": "other", "sessionName": "Other chat", "capturedAt": 5,
+                        "truncated": true,
+                    }},
+                    {"text": "Two"},
+                ],
+                "directory_references": [{"hostId": "local", "path": "/work"}],
+            }]),
+            json!(["assistant", {"maka02_0_0_0": {"Bash": {}}}]),
+            json!(["tool", "maka02_0_0_0", "error", "half"]),
+            json!(["assistant", "Done.\n\nReport\nBuild\nStatus: green"]),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn keeps_an_answer_that_broke_off_only_if_no_other_followed() {
+    let hidden = |mut event: Value| {
+        event["modelVisibility"] = json!("hidden");
+        event
+    };
+    let mut unfinished = said("s0", "The");
+    unfinished["partial"] = json!(true);
+    let messages = logged(json!([
+        opened("fresh", json!({})),
+        asked("Why?"),
+        unfinished,
+        hidden(thought("s1", "Because")),
+        hidden(said("s1", "The answer is fo")),
+        said("s2", "The answer is 42."),
+        of("r", "t2", asked("And then?")),
+        of("r", "t2", hidden(said("s3", "Anyth"))),
+        of("r", "t2", hidden(said("s4", ""))),
+    ]))
+    .await;
+    assert_eq!(
+        messages,
+        [
+            json!(["user", "Why?"]),
+            json!(["assistant", "The answer is 42."]),
+            json!(["user", "And then?"]),
+            json!([
+                "assistant",
+                "Anyth\n\n[Response stream ended before completion]"
+            ]),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn shows_the_version_of_a_result_that_the_model_saw() {
+    let projected = |id: &str, projection: Value| {
+        with(
+            returned(id, "for the user"),
+            ["content", "modelProjection"],
+            projection,
+        )
+    };
+    let failure = json!({"kind": "failure", "message": "Too large"});
+    let image = json!({"kind": "image", "mimeType": "image/png",
+        "ref": {"kind": "session_file", "relativePath": "deleted"}});
+    let messages = logged(json!([
+        opened("fresh", json!({})),
+        called("s", "short"),
+        called("s", "denied"),
+        called("s", "failed"),
+        called("s", "image"),
+        projected("short", json!({"kind": "text", "text": "short"})),
+        projected("denied", json!({"kind": "execution_denied"})),
+        projected("failed", failure.clone()),
+        with(projected("image", failure), ["content", "result"], image),
+    ]))
+    .await;
+    assert_eq!(
+        messages[1..],
+        [
+            json!(["tool", "maka02_0_0_0", "short"]),
+            json!(["tool", "maka02_0_0_1", "error", "The tool call was denied."]),
+            json!(["tool", "maka02_0_0_2", "error", "Too large"]),
+            json!(["tool", "maka02_0_0_3", "[image]"]),
+        ]
+    );
 }

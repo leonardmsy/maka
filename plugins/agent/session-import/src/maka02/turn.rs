@@ -17,6 +17,7 @@
  * under the License.
  */
 
+use crate::exact::content::Interrupted;
 use maka_agent_facts::{
     history_snapshot::HistoricalRole,
     input::MessageInput,
@@ -31,6 +32,7 @@ pub(super) struct Record {
     pub id: String,
     pub at: u64,
     pub turn: Option<String>,
+    pub run: Option<String>,
     pub events: Vec<Event>,
 }
 
@@ -43,11 +45,16 @@ pub(super) enum Event {
         /// 0.1 showed a step's text before its calls, in whatever order it stored them.
         before_calls: bool,
     },
+    BrokeOff(String),
     Called {
         step: Option<String>,
         call_id: String,
         name: String,
         input: Value,
+        starts_recorded: bool,
+    },
+    Started {
+        call_id: String,
     },
     Returned {
         call_id: String,
@@ -75,7 +82,12 @@ pub(super) enum Shown {
 pub(super) struct Attachment {
     pub name: String,
     pub mime_type: String,
-    pub artifact: Option<String>,
+    pub file: Option<StoredFile>,
+}
+
+pub(super) enum StoredFile {
+    Artifact(String),
+    Offloaded(String),
 }
 
 pub(super) struct Turn {
@@ -111,6 +123,7 @@ pub(super) enum Body {
     Interrupted {
         call_id: String,
         name: String,
+        reason: Interrupted,
     },
 }
 
@@ -130,13 +143,20 @@ struct Builder {
     rows: Vec<TurnRow>,
     entries: Vec<Entry>,
     replies: Vec<Reply>,
-    steps: HashMap<String, Step>,
-    newest_calls: HashMap<String, CallPlace>,
+    broken_off: Option<Box<Message>>,
+    runs: HashMap<Option<String>, Run>,
 }
 
 enum Entry {
     Message(Box<Message>),
     Reply(usize),
+}
+
+/// Steps and calls have ids that providers use again in another run.
+#[derive(Default)]
+struct Run {
+    steps: HashMap<String, Step>,
+    newest_calls: HashMap<String, CallPlace>,
 }
 
 #[derive(Clone, Copy)]
@@ -164,7 +184,7 @@ struct Call {
 }
 
 enum Outcome {
-    Missing,
+    Missing(Interrupted),
     Returned(Origin, ToolResult),
 }
 
@@ -196,8 +216,8 @@ impl Builder {
             rows: Vec::new(),
             entries: Vec::new(),
             replies: Vec::new(),
-            steps: HashMap::new(),
-            newest_calls: HashMap::new(),
+            broken_off: None,
+            runs: HashMap::new(),
         }
     }
 
@@ -212,11 +232,11 @@ impl Builder {
             messages: Vec::new(),
         });
         for event in record.events {
-            self.apply(origin.clone(), event);
+            self.apply(origin.clone(), &record.run, event);
         }
     }
 
-    fn apply(&mut self, origin: Origin, event: Event) {
+    fn apply(&mut self, origin: Origin, run: &Option<String>, event: Event) {
         match event {
             Event::Prompted(prompt) => {
                 self.entries.push(Entry::Message(Box::new(Message {
@@ -224,49 +244,75 @@ impl Builder {
                     body: Body::Prompt(prompt),
                 })));
             }
-            Event::Said { text, .. } if text.is_empty() => {}
+            Event::Said { text, .. } | Event::BrokeOff(text) if text.is_empty() => {}
             Event::Said {
                 step,
                 kind,
                 text,
                 before_calls,
             } => {
-                let reply = match self.step(&step) {
+                let reply = match self.step(run, &step) {
                     Some(step) if before_calls => step.first_reply,
                     Some(step) if self.replies[step.last_reply].calls.is_empty() => step.last_reply,
-                    _ => self.start_reply(step, origin),
+                    _ => self.start_reply(run, step, origin),
                 };
                 self.replies[reply].say(kind, text);
+            }
+            Event::BrokeOff(text) => {
+                let text = format!("{text}\n\n[Response stream ended before completion]");
+                self.broken_off = Some(Box::new(Message {
+                    origin,
+                    body: Body::Assistant(vec![text_part(TextKind::Text, text)]),
+                }));
             }
             Event::Called {
                 step,
                 call_id,
                 name,
                 input,
+                starts_recorded,
             } => {
-                let reply = match self.step(&step) {
+                let reply = match self.step(run, &step) {
                     Some(step) => step.last_reply,
-                    None => self.start_reply(step, origin),
+                    None => self.start_reply(run, step, origin),
                 };
                 let call = self.replies[reply].calls.len();
                 let id = format!("maka02_{}_{reply}_{call}", self.ordinal);
-                self.replies[reply].calls.push(Call::new(id, name, input));
-                self.newest_calls.insert(call_id, CallPlace { reply, call });
+                self.replies[reply]
+                    .calls
+                    .push(Call::new(id, name, input, starts_recorded));
+                self.run(run)
+                    .newest_calls
+                    .insert(call_id, CallPlace { reply, call });
+            }
+            Event::Started { call_id } => {
+                if let Some(outcome @ Outcome::Missing(_)) = self.outcome(run, &call_id) {
+                    *outcome = Outcome::Missing(Interrupted::Unknown);
+                }
             }
             Event::Returned { call_id, result } => {
-                if let Some(place) = self.newest_calls.get(&call_id) {
-                    self.replies[place.reply].calls[place.call].outcome =
-                        Outcome::Returned(origin, result);
+                if let Some(outcome) = self.outcome(run, &call_id) {
+                    *outcome = Outcome::Returned(origin, result);
                 }
             }
         }
     }
 
-    fn step(&self, id: &Option<String>) -> Option<Step> {
-        self.steps.get(id.as_ref()?).copied()
+    fn run(&mut self, id: &Option<String>) -> &mut Run {
+        self.runs.entry(id.clone()).or_default()
     }
 
-    fn start_reply(&mut self, step: Option<String>, origin: Origin) -> usize {
+    fn step(&self, run: &Option<String>, id: &Option<String>) -> Option<Step> {
+        self.runs.get(run)?.steps.get(id.as_ref()?).copied()
+    }
+
+    fn outcome(&mut self, run: &Option<String>, call_id: &str) -> Option<&mut Outcome> {
+        let place = *self.runs.get(run)?.newest_calls.get(call_id)?;
+        Some(&mut self.replies[place.reply].calls[place.call].outcome)
+    }
+
+    fn start_reply(&mut self, run: &Option<String>, step: Option<String>, origin: Origin) -> usize {
+        self.broken_off = None;
         let place = self.replies.len();
         self.entries.push(Entry::Reply(place));
         self.replies.push(Reply {
@@ -276,7 +322,8 @@ impl Builder {
             calls: Vec::new(),
         });
         if let Some(step) = step {
-            self.steps
+            self.run(run)
+                .steps
                 .entry(step)
                 .or_insert(Step {
                     first_reply: place,
@@ -291,7 +338,11 @@ impl Builder {
         let mut replies: Vec<_> = self.replies.into_iter().map(Reply::into_messages).collect();
         let mut rows = self.rows;
         let mut latest = 0;
-        for entry in self.entries {
+        for entry in self
+            .entries
+            .into_iter()
+            .chain(self.broken_off.map(Entry::Message))
+        {
             let messages = match entry {
                 Entry::Message(message) => vec![*message],
                 Entry::Reply(place) => std::mem::take(&mut replies[place]),
@@ -332,7 +383,7 @@ impl Reply {
 }
 
 impl Call {
-    fn new(id: String, name: String, input: Value) -> Self {
+    fn new(id: String, name: String, input: Value, starts_recorded: bool) -> Self {
         Self {
             call: ModelToolCall {
                 id,
@@ -341,7 +392,11 @@ impl Call {
                 provider_options: None,
                 provider_executed: false,
             },
-            outcome: Outcome::Missing,
+            outcome: Outcome::Missing(if starts_recorded {
+                Interrupted::NotStarted
+            } else {
+                Interrupted::Unknown
+            }),
         }
     }
 }
@@ -358,13 +413,17 @@ impl Outcome {
                     result,
                 },
             },
-            Self::Missing => Message {
+            Self::Missing(reason) => Message {
                 origin: Origin {
                     position: called_at,
                     id: format!("interrupted:{call_id}"),
                     at: None,
                 },
-                body: Body::Interrupted { call_id, name },
+                body: Body::Interrupted {
+                    call_id,
+                    name,
+                    reason,
+                },
             },
         }
     }

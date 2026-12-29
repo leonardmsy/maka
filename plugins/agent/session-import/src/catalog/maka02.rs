@@ -51,6 +51,7 @@ pub async fn list(
     let [table] = tables(
         views,
         root,
+        DATABASE,
         vec![Statement {
             sql: "SELECT session_id,name,created_at,last_message_at,is_archived,
                          revision_root_session_id,payload_json

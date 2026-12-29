@@ -18,6 +18,7 @@
  */
 
 use super::{
+    Store,
     turn::{Event, Record},
     wire::{Response, Text, decode},
 };
@@ -90,9 +91,18 @@ struct ThinkingPart {
 }
 
 /// Versions before 0.1.11 have no such table.
-pub(super) const CHUNKS: &str = "session_message_chunks";
+const CHUNKS: &str = "session_message_chunks";
 
-pub(super) fn read(messages: &Table, chunks: &Table) -> Result<Vec<Record>, Error> {
+pub(super) const STORE: Store = Store {
+    table: "session_messages",
+    select: "SELECT * FROM session_messages WHERE session_id=?1 ORDER BY sequence",
+    extra_table: CHUNKS,
+    select_extra: "SELECT * FROM session_message_chunks
+                   WHERE session_id=?1 ORDER BY sequence,chunk_index",
+    read,
+};
+
+fn read(messages: &Table, chunks: &Table) -> Result<Vec<Record>, Error> {
     let chunked = join(chunks)?;
     let mut turns = HashMap::new();
     let mut records = Vec::with_capacity(messages.rows.len());
@@ -139,6 +149,7 @@ impl StoredMessage {
                 call_id: self.id.clone(),
                 name: tool_name,
                 input: args,
+                starts_recorded: false,
             }],
             StoredBody::ToolResult {
                 tool_use_id,
@@ -153,6 +164,7 @@ impl StoredMessage {
             row,
             id: self.id,
             at: self.ts,
+            run: None,
             turn: self.turn_id,
             events,
         }
