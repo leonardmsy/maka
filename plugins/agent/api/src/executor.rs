@@ -83,12 +83,6 @@ impl ExternalConfiguration {
     pub fn acp_agent(&self, id: &str) -> Option<&CustomAcpAgent> {
         self.acp_agents.get(id)
     }
-    pub fn runtime_enabled(&self, runtime: &ExternalRuntime) -> bool {
-        match runtime {
-            ExternalRuntime::Native(native) => self.runtimes.enabled(*native),
-            ExternalRuntime::Acp(id) => self.acp_agents.get(id).is_some_and(|agent| agent.enabled),
-        }
-    }
 }
 
 fn default_custom_acp_enabled() -> bool {

@@ -36,7 +36,7 @@ A plugin package (`package.ts`) is an authored deployment unit (`host`, `ui`, or
 3. The State Root commits the desired deployment source and package bytes at a new monotonic revision.
 4. `maka-host-runtime` reconciles enabled Host services in the background, while the NSH workbench observes the same source and mounts enabled UI contributions.
 
-Installing a package adds it to the local store without activating it; explicit composition nodes control what runs. Reconfiguring a deployment keeps unchanged service activations alive, while modified or removed instances stop admitting new requests and drain in-flight operations before retiring.
+Installing a package adds it to the local store without activating it; explicit composition nodes control what runs. Reconfiguring a deployment keeps unchanged service activations alive, while modified or removed instances stop admitting new requests and drain in-flight operations before retiring. Draining covers accepted calls, not background work such as Agent runs, which closing the instance interrupts. A native service may instead accept a configuration-only change in place: the Agent applies external runtime settings this way, so active runs continue with the configuration they started with.
 
 Both the terminal shell (cell grid or pixel graphics) and the desktop window execute the same TSX/NSH workbench in a single shared VM. Trusted UI modules export `activate(context)` to register roots, views, commands, panels, settings pages, and tool cards; an optional `prepareReload()` hands off JSON state across live UI reloads for the same instance identity.
 

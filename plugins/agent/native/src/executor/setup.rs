@@ -37,8 +37,7 @@ impl Executors {
             .ok_or("executor_setup_requires_mutation")?
             .operation;
         let backend = self
-            .backends
-            .get(&input.executor)
+            .backend(&input.executor)
             .ok_or("agent_executor_unavailable")?;
         let Implementation::Service(backend) = &backend.implementation else {
             return Err("agent_executor_setup_unavailable".into());

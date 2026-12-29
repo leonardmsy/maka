@@ -45,6 +45,7 @@ mod mcp;
 mod probe_cache;
 mod replay;
 mod runtime;
+mod runtimes;
 mod steering;
 mod tools;
 pub(crate) const TURN_ENDED: &str = "Turn ended. No further tools can be called.";
@@ -63,6 +64,7 @@ pub(crate) use candidates::{
 pub(crate) use custom_acp::test_connection as test_custom_acp_connection;
 pub(crate) use history::{HistoryDelivery, Inputs, PreparedHistory};
 pub(crate) use runtime::uses_relative_command_context;
+pub(crate) use runtimes::Runtimes;
 pub(crate) use tools::{HostEffects, HostTools, RemoteToolProxy, Tools as HostBoundTools};
 
 /// Observation addresses from the original runtime acknowledgement. None is a
@@ -347,8 +349,7 @@ impl ExternalMemoryRefresh {
 }
 
 pub(crate) struct External {
-    commands: BTreeMap<ExternalRuntime, NativeCommand>,
-    names: BTreeMap<ExternalRuntime, String>,
+    runtimes: runtimes::ConfiguredRuntimes,
     active_acp_protocols: std::sync::RwLock<BTreeMap<maka_agent_facts::durable::RunId, u8>>,
     queries: Arc<maka_plugin_core::work::resources::Resources>,
     catalog: tokio::sync::Mutex<Catalog>,
@@ -366,57 +367,29 @@ pub(crate) struct External {
     sessions: maka_host_runtime::storage::Storage,
     package: String,
     activation: String,
-    pub basis: String,
 }
 impl External {
     pub fn capture(
         context: &NativeContext,
-        configuration: &ExternalConfiguration,
+        configuration: Option<ExternalConfiguration>,
     ) -> Result<Arc<Self>, String> {
         let persistence = context
             .persistence()
             .ok_or("External agents require persistence")?;
-        let mut commands = BTreeMap::new();
-        let mut names = BTreeMap::new();
-        for runtime in configuration.enabled_runtimes() {
-            let command =
-                configuration
-                    .command(runtime)
-                    .cloned()
-                    .unwrap_or_else(|| NativeCommand {
-                        executable: runtime.executable().into(),
-                        args: Vec::new(),
-                        env: BTreeMap::new(),
-                    });
-            runtime::validate_command(runtime, &command)?;
-            let key = ExternalRuntime::Native(runtime);
-            commands.insert(key.clone(), command);
-            names.insert(key, runtime.name().into());
-        }
-        for (id, agent) in &configuration.acp_agents {
-            agent.validate(id)?;
-            if agent.enabled {
-                let key = ExternalRuntime::Acp(id.clone());
-                commands.insert(key.clone(), agent.as_command());
-                names.insert(key, agent.name.clone());
-            }
-        }
         let root = persistence
             .store()
             .owned_root()
             .map_err(|error| error.to_string())?;
-        let basis = hex::encode(Sha256::digest(
-            serde_json::to_vec(&(
-                "maka.native-external-basis.v2",
-                root.root_id(),
-                &persistence.source().state_domain,
-                persistence.source().deployment,
-                context.activation().instance(),
-                context.package(),
-                &commands,
-            ))
-            .map_err(|e| e.to_string())?,
-        ));
+        let runtimes = runtimes::ConfiguredRuntimes::new(
+            runtimes::Identity {
+                root: root.root_id().to_owned(),
+                state_domain: persistence.source().state_domain.clone(),
+                deployment: persistence.source().deployment,
+                instance: context.activation().instance().clone(),
+                package: context.package().clone(),
+            },
+            configuration,
+        )?;
         let prefix = hex::encode(Sha256::digest(
             serde_json::to_vec(&(
                 &persistence.source().state_domain,
@@ -435,8 +408,7 @@ impl External {
             .map_err(|error| error.to_string())?,
         );
         Ok(Arc::new(Self {
-            commands,
-            names,
+            runtimes,
             active_acp_protocols: std::sync::RwLock::new(BTreeMap::new()),
             sessions,
             queries: Arc::default(),
@@ -457,7 +429,6 @@ impl External {
             root: persistence.store().clone(),
             package: context.package().id.clone(),
             activation: context.activation().epoch().to_string(),
-            basis,
         }))
     }
     pub(crate) fn source_identity(&self) -> maka_agent_facts::executor::Binding {
@@ -477,19 +448,37 @@ impl External {
             .await;
     }
 
+    pub(super) fn runtimes(&self) -> Arc<Runtimes> {
+        self.runtimes.current()
+    }
+    pub(super) fn accepted_runtimes(&self, basis: &str) -> Option<Arc<Runtimes>> {
+        self.runtimes.accepted(basis)
+    }
+    pub(super) fn runtime_changes(&self) -> tokio::sync::watch::Receiver<Arc<Runtimes>> {
+        self.runtimes.changes()
+    }
+    pub(super) fn reconfigure(
+        &self,
+        configuration: Option<ExternalConfiguration>,
+    ) -> Result<(), String> {
+        self.runtimes.replace(configuration)
+    }
+
     pub fn admit(
         self: &Arc<Self>,
+        runtimes: Arc<Runtimes>,
         request: Request,
         host_tools: Option<HostTools>,
         binding: Arc<dyn TaskBinding>,
         inputs: Arc<dyn Inputs>,
         isolated: maka_process::isolated::TaskOwner,
     ) -> Result<Admitted, Error> {
-        self.require_runtime(request.settings.runtime.as_deref())?;
+        runtimes.require(request.settings.runtime.as_deref())?;
         Ok(Admitted {
             identity: self.source_identity(),
             execution: Box::new(Call {
                 owner: self.clone(),
+                runtimes,
                 request,
                 host_tools,
                 binding,
@@ -625,15 +614,6 @@ impl External {
         lifecycle.closed(outcome.clone()).await?;
         Ok(NativeTaskObservation::Known { outcome })
     }
-    pub(super) fn has_runtime(&self, runtime: &ExternalRuntime) -> bool {
-        self.commands.contains_key(runtime)
-    }
-    pub(super) fn display_name(&self, runtime: &ExternalRuntime) -> String {
-        self.names
-            .get(runtime)
-            .cloned()
-            .unwrap_or_else(|| runtime.as_str().to_owned())
-    }
     pub(super) fn set_active_acp_protocol(
         &self,
         run_id: maka_agent_facts::durable::RunId,
@@ -650,10 +630,6 @@ impl External {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(&run_id);
     }
-    pub(super) fn has_acp_runtime(&self, id: &str) -> bool {
-        self.commands
-            .contains_key(&ExternalRuntime::Acp(id.to_owned()))
-    }
     pub(super) fn active_acp_protocol(
         &self,
         run_id: maka_agent_facts::durable::RunId,
@@ -663,20 +639,6 @@ impl External {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .get(&run_id)
             .copied()
-    }
-    pub(super) fn require_runtime(&self, runtime: Option<&str>) -> Result<ExternalRuntime, Error> {
-        let runtime =
-            ExternalRuntime::parse(runtime.ok_or_else(|| {
-                Error::Invalid("External agent requires a runtime selection".into())
-            })?)
-            .map_err(Error::Invalid)?;
-        if !self.commands.contains_key(&runtime) {
-            return Err(Error::Invalid(format!(
-                "External agent runtime is not enabled: {}",
-                runtime.as_str()
-            )));
-        }
-        Ok(runtime)
     }
     pub async fn query(
         self: &Arc<Self>,
@@ -693,7 +655,7 @@ impl External {
             .ok_or_else(|| Error::Invalid("Missing external query kind".into()))?;
         let selected = request
             .get("runtime")
-            .map(|id| self.require_runtime(id.as_str()))
+            .map(|id| self.runtimes().require(id.as_str()))
             .transpose()?;
         match kind {
             "status" => {
@@ -725,16 +687,6 @@ impl External {
         self.catalog_changes.subscribe()
     }
 
-    async fn probe_fingerprint(
-        &self,
-        runtime: &ExternalRuntime,
-        cwd: &str,
-    ) -> Option<probe_cache::ProbeFingerprint> {
-        let command = self.commands.get(runtime)?;
-        let display_name = self.display_name(runtime);
-        probe_cache::compute_fingerprint(runtime, &display_name, command, cwd).await
-    }
-
     async fn read_catalog<T>(
         self: &Arc<Self>,
         cwd: String,
@@ -742,14 +694,18 @@ impl External {
         read: catalog::Read,
         force_refresh: bool,
         cancellation: CancellationToken,
-        extract: impl Fn(&Catalog) -> (T, bool),
+        extract: impl Fn(&Catalog, &Runtimes) -> (T, bool),
     ) -> Result<T, Error> {
         if cancellation.is_cancelled() || self.stop.is_cancelled() {
             return Err(Error::Cancelled);
         }
-        let runtimes: Vec<ExternalRuntime> = self
-            .commands
-            .keys()
+        let configured = self.runtimes();
+        let scope = catalog::Scope {
+            cwd: cwd.clone(),
+            revision: configured.revision(),
+        };
+        let runtimes: Vec<ExternalRuntime> = configured
+            .enabled()
             .filter(|runtime| {
                 selected
                     .as_ref()
@@ -766,11 +722,11 @@ impl External {
         let mut fingerprints: BTreeMap<ExternalRuntime, Option<probe_cache::ProbeFingerprint>> =
             BTreeMap::new();
         let mut persisted_stale: BTreeMap<ExternalRuntime, Value> = BTreeMap::new();
-        let mode = if read == catalog::Read::Snapshot {
+        let mode = if read == catalog::Read::Snapshot && cache.covers(&scope) {
             catalog::PrepareMode::ReadOnly
         } else if force_refresh {
             catalog::PrepareMode::ForceRefresh
-        } else if !cache.is_hot(&cwd, &runtimes, Instant::now()) {
+        } else if !cache.is_hot(&scope, &runtimes, Instant::now()) {
             catalog::PrepareMode::Passive
         } else {
             catalog::PrepareMode::ReadOnly
@@ -781,7 +737,7 @@ impl External {
                 if cancellation.is_cancelled() || self.stop.is_cancelled() {
                     return Err(Error::Cancelled);
                 }
-                let fp = self.probe_fingerprint(runtime, &cwd).await;
+                let fp = configured.fingerprint(runtime, &cwd).await;
                 fingerprints.insert(runtime.clone(), fp);
             }
             if mode == catalog::PrepareMode::Passive {
@@ -792,7 +748,7 @@ impl External {
                         .filter_map(|runtime| {
                             let fp = fingerprints.get(runtime).and_then(Option::as_ref)?;
                             cache
-                                .needs_hydration(&cwd, runtime, Some(fp))
+                                .needs_hydration(&scope, runtime, Some(fp))
                                 .then(|| (runtime.clone(), fp.clone()))
                         })
                         .collect()
@@ -811,7 +767,12 @@ impl External {
             if cancellation.is_cancelled() || self.stop.is_cancelled() {
                 return Err(Error::Cancelled);
             }
-            cache.prepare_cwd(&cwd);
+            if scope.revision != self.runtimes().revision() {
+                return Err(catalog_scope_changed());
+            }
+            if cache.prepare_scope(&scope) {
+                self.catalog_changes.send_modify(|_| {});
+            }
             for runtime in &runtimes {
                 let fp = fingerprints.get(runtime).cloned().flatten();
                 cache.reconcile_fingerprint(runtime, fp.as_ref());
@@ -821,7 +782,7 @@ impl External {
             }
         }
         let (generation, work) = cache.prepare(
-            &cwd,
+            &scope,
             runtimes.into_iter().map(|runtime| {
                 let fp = fingerprints.get(&runtime).cloned().flatten();
                 (runtime, fp)
@@ -831,6 +792,7 @@ impl External {
         );
         for (runtime, probe_epoch) in work {
             let owner = self.clone();
+            let configured = configured.clone();
             let cwd = cwd.clone();
             let fingerprint = fingerprints.get(&runtime).cloned().flatten();
             self.probe_tasks.spawn(async move {
@@ -839,6 +801,7 @@ impl External {
                 } else {
                     owner
                         .discover(
+                            configured,
                             cwd,
                             DiscoverWork::Runtime(runtime.clone()),
                             owner.stop.child_token(),
@@ -877,11 +840,9 @@ impl External {
             changes.borrow_and_update();
             cache.failure()?;
             if !cache.is_current(generation) {
-                return Err(Error::Invalid(
-                    "Native catalog workspace changed; retry the read".into(),
-                ));
+                return Err(catalog_scope_changed());
             }
-            let (output, refreshing) = extract(&cache);
+            let (output, refreshing) = extract(&cache, &configured);
             if read != catalog::Read::Resolve || !refreshing {
                 return Ok(output);
             }
@@ -903,7 +864,7 @@ impl External {
         cancellation: CancellationToken,
     ) -> Result<(Vec<Value>, bool, bool), Error> {
         let selected_for_extract = selected.clone();
-        self.read_catalog(cwd, selected, read, false, cancellation, |cache| {
+        self.read_catalog(cwd, selected, read, false, cancellation, |cache, _| {
             let snapshot = cache.snapshot(selected_for_extract.as_ref());
             let refreshing = snapshot.1;
             (snapshot, refreshing)
@@ -926,20 +887,20 @@ impl External {
                 catalog::Read::Resolve,
                 refresh,
                 cancellation,
-                |cache| {
+                |cache, runtimes| {
                     let (_, refreshing, _) = cache.snapshot(selected_for_extract.as_ref());
                     let records = if refreshing {
                         Vec::new()
                     } else {
                         cache.status_records(
-                            self.commands
-                                .keys()
+                            runtimes
+                                .enabled()
                                 .filter(|runtime| {
                                     selected_for_extract
                                         .as_ref()
                                         .is_none_or(|selected| selected == *runtime)
                                 })
-                                .map(|runtime| (runtime.clone(), self.display_name(runtime))),
+                                .map(|runtime| (runtime.clone(), runtimes.display_name(runtime))),
                         )
                     };
                     (records, refreshing)
@@ -951,6 +912,7 @@ impl External {
 
     fn spawn_usage_limits_probe(
         self: &Arc<Self>,
+        runtimes: Arc<Runtimes>,
         cwd: String,
         runtime: ExternalRuntime,
         fingerprint: Option<probe_cache::ProbeFingerprint>,
@@ -967,6 +929,7 @@ impl External {
             } else {
                 owner
                     .discover(
+                        runtimes,
                         cwd.clone(),
                         DiscoverWork::UsageLimits(runtime.clone()),
                         owner.stop.child_token(),
@@ -1010,22 +973,22 @@ impl External {
         if cancellation.is_cancelled() || self.stop.is_cancelled() {
             return Err(Error::Cancelled);
         }
-        let mut completion = if !force_refresh {
-            match self
-                .usage_limits
-                .lock()
-                .await
-                .fast_path(&cwd, &runtime, Instant::now())
-            {
-                Some(UsageFastPath::Immediate(value)) => return Ok(value),
-                Some(UsageFastPath::Wait(rx)) => Some(rx),
-                None => None,
+        let runtimes = self.runtimes();
+        let mut completion = {
+            let mut cache = self.usage_limits.lock().await;
+            cache.reconfigured(runtimes.revision());
+            if force_refresh {
+                None
+            } else {
+                match cache.fast_path(&cwd, &runtime, Instant::now()) {
+                    Some(UsageFastPath::Immediate(value)) => return Ok(value),
+                    Some(UsageFastPath::Wait(rx)) => Some(rx),
+                    None => None,
+                }
             }
-        } else {
-            None
         };
         if completion.is_none() {
-            let fingerprint = self.probe_fingerprint(&runtime, &cwd).await;
+            let fingerprint = runtimes.fingerprint(&runtime, &cwd).await;
             if cancellation.is_cancelled() || self.stop.is_cancelled() {
                 return Err(Error::Cancelled);
             }
@@ -1045,6 +1008,7 @@ impl External {
             if cancellation.is_cancelled() || self.stop.is_cancelled() {
                 return Err(Error::Cancelled);
             }
+            cache.reconfigured(runtimes.revision());
             match cache.prepare(
                 &cwd,
                 runtime.clone(),
@@ -1055,7 +1019,7 @@ impl External {
             ) {
                 UsagePlan::Immediate(value) => return Ok(value),
                 UsagePlan::StaleAndRefresh { mut value, tx } => {
-                    self.spawn_usage_limits_probe(cwd.clone(), runtime, fingerprint, tx);
+                    self.spawn_usage_limits_probe(runtimes, cwd.clone(), runtime, fingerprint, tx);
                     if let Some(obj) = value.as_object_mut() {
                         obj.insert("refreshing".into(), Value::Bool(true));
                     }
@@ -1063,7 +1027,7 @@ impl External {
                 }
                 UsagePlan::Wait(rx) => completion = Some(rx),
                 UsagePlan::FetchAndWait { tx, rx } => {
-                    self.spawn_usage_limits_probe(cwd.clone(), runtime, fingerprint, tx);
+                    self.spawn_usage_limits_probe(runtimes, cwd.clone(), runtime, fingerprint, tx);
                     completion = Some(rx);
                 }
             }
@@ -1087,6 +1051,7 @@ impl External {
 
     async fn discover(
         self: &Arc<Self>,
+        runtimes: Arc<Runtimes>,
         cwd: String,
         work_kind: DiscoverWork,
         cancellation: CancellationToken,
@@ -1104,9 +1069,9 @@ impl External {
                 }
                 match work_kind {
                     DiscoverWork::Runtime(runtime) => {
-                        let name = owner.display_name(&runtime);
+                        let name = runtimes.display_name(&runtime);
                         discovery::discover_runtime(
-                            &owner.commands,
+                            runtimes.commands(),
                             &name,
                             &cwd,
                             runtime,
@@ -1115,7 +1080,7 @@ impl External {
                         .await
                     }
                     DiscoverWork::UsageLimits(runtime) => {
-                        discovery::usage_limits(&owner.commands, &cwd, runtime, cancel.clone())
+                        discovery::usage_limits(runtimes.commands(), &cwd, runtime, cancel.clone())
                             .await
                     }
                 }
@@ -1167,11 +1132,11 @@ impl External {
     async fn bridge(
         &self,
         request: &Request,
+        runtime: ExternalRuntime,
         tools: tools::Tools,
         directory: PathBuf,
         history_delivery: history::HistoryDelivery,
     ) -> Result<Arc<mcp::Bridge>, Error> {
-        let runtime = self.require_runtime(request.settings.runtime.as_deref())?;
         let endpoint = self
             .ensure_endpoint(
                 &request.conversation_key,
@@ -1209,8 +1174,8 @@ impl External {
         isolated: maka_process::isolated::TaskOwner,
         cancellation: CancellationToken,
     ) -> Result<Outcome, Error> {
-        let runtime = self.require_runtime(Some(runtime_name))?;
-        let config = &self.commands[&runtime];
+        let runtimes = self.runtimes();
+        let (runtime, config) = runtimes.require_command(Some(runtime_name))?;
         let conversation_key = format!("remote:{source_root}:{session_id}");
         let endpoint = mcp::Endpoint::open(conversation_key.clone()).await?;
         endpoint.local_addr().await?;
@@ -1315,6 +1280,7 @@ impl External {
         let tracker = Arc::new(ContextUsageTracker::new(output));
         let result = runtime::execute(
             runtime,
+            config,
             self,
             launch_cwd,
             native_request.into(),
@@ -1368,16 +1334,10 @@ impl External {
         }
         failure.map_or(Ok(()), Err)
     }
-    fn maybe_update_antigravity(self: &Arc<Self>, cwd: &str) {
+    fn maybe_update_antigravity(self: &Arc<Self>, config: &NativeCommand, cwd: &str) {
         if self.stop.is_cancelled() {
             return;
         }
-        let Some(config) = self
-            .commands
-            .get(&ExternalRuntime::Native(NativeRuntime::Antigravity))
-        else {
-            return;
-        };
         if agy::auto_update_disabled(config) {
             return;
         }
@@ -1448,6 +1408,7 @@ impl External {
 }
 struct Call {
     owner: Arc<External>,
+    runtimes: Arc<Runtimes>,
     request: Request,
     host_tools: Option<HostTools>,
     binding: Arc<dyn TaskBinding>,
@@ -1658,6 +1619,7 @@ impl Call {
     ) -> Result<Outcome, Error> {
         let Self {
             owner,
+            runtimes,
             request,
             host_tools,
             binding,
@@ -1690,8 +1652,8 @@ impl Call {
                 .root
                 .session_for_work(execution.as_ref(), &request.execution.session_id)
                 .map_err(|e| Error::Persistence(e.to_string()))?;
-            let runtime = owner.require_runtime(request.settings.runtime.as_deref())?;
-            let config = &owner.commands[&runtime];
+            let (runtime, config) =
+                runtimes.require_command(request.settings.runtime.as_deref())?;
             let host_tools = tools::Tools::bind(
                 host_tools.clone(),
                 &request,
@@ -1783,6 +1745,7 @@ impl Call {
             let bridge = owner
                 .bridge(
                     &request,
+                    runtime.clone(),
                     host_tools,
                     material_root.join("mcp"),
                     history_delivery,
@@ -1790,6 +1753,7 @@ impl Call {
                 .await?;
             Ok((
                 runtime,
+                config,
                 materials,
                 journal,
                 steering,
@@ -1798,7 +1762,7 @@ impl Call {
             ))
         }
         .await;
-        let (runtime, mut materials, mut journal, mut steering, bridge, deferred_history) =
+        let (runtime, config, mut materials, mut journal, mut steering, bridge, deferred_history) =
             match prepared {
                 Ok(prepared) => prepared,
                 Err(PrelaunchError::Rejected { code, message })
@@ -1854,6 +1818,7 @@ impl Call {
         let tracker = Arc::new(ContextUsageTracker::new(output));
         let result = runtime::execute(
             runtime,
+            config,
             &owner,
             cwd,
             native_request.into(),
@@ -1965,6 +1930,10 @@ const USAGE_LIMITS_TTL: Duration = Duration::from_secs(300);
 const USAGE_LIMITS_MAX_ENTRIES: usize = 16;
 const PROBE_FINISH_TIMEOUT: Duration = Duration::from_secs(5);
 
+fn catalog_scope_changed() -> Error {
+    Error::Invalid("Native catalog scope changed; retry the read".into())
+}
+
 fn is_non_cacheable_probe_error(error: &Error) -> bool {
     matches!(
         error,
@@ -1980,6 +1949,7 @@ type UsageOutcome = Option<Result<Value, Error>>;
 
 #[derive(Default)]
 struct UsageLimitsCache {
+    revision: u64,
     entries: BTreeMap<(String, ExternalRuntime), UsageEntry>,
 }
 
@@ -2029,6 +1999,14 @@ enum UsagePlan {
 }
 
 impl UsageLimitsCache {
+    fn reconfigured(&mut self, revision: u64) {
+        if self.revision == revision {
+            return;
+        }
+        self.revision = revision;
+        self.entries.clear();
+    }
+
     fn fast_path(
         &self,
         cwd: &str,
@@ -2283,18 +2261,21 @@ mod probe_swr_tests {
         }
 
         fn external(&self, probe: TestProbe) -> Arc<External> {
-            let runtime = ExternalRuntime::Native(NativeRuntime::Antigravity);
-            let mut commands = BTreeMap::new();
-            let mut names = BTreeMap::new();
-            commands.insert(
-                runtime.clone(),
-                NativeCommand {
-                    executable: self.binary.to_string_lossy().into_owned(),
-                    args: Vec::new(),
-                    env: BTreeMap::new(),
+            let configuration = serde_json::from_value(serde_json::json!({
+                "runtimes": {"antigravity": true},
+                "commands": {"antigravity": {"executable": self.binary}},
+            }))
+            .unwrap();
+            let identity = runtimes::Identity {
+                root: self.root_id.clone(),
+                state_domain: "test".into(),
+                deployment: Uuid::nil(),
+                instance: maka_plugin_core::composition::InstanceId(vec![Uuid::nil()]),
+                package: maka_plugin_core::package::PackageRef {
+                    id: "test".into(),
+                    revision: "test".into(),
                 },
-            );
-            names.insert(runtime, "Antigravity".into());
+            };
             let sessions = maka_host_runtime::storage::Storage::new(
                 self.store.clone(),
                 "test/".into(),
@@ -2305,8 +2286,7 @@ mod probe_swr_tests {
                 .unwrap(),
             );
             Arc::new(External {
-                commands,
-                names,
+                runtimes: runtimes::ConfiguredRuntimes::new(identity, Some(configuration)).unwrap(),
                 active_acp_protocols: std::sync::RwLock::new(BTreeMap::new()),
                 queries: Arc::default(),
                 catalog: tokio::sync::Mutex::new(Catalog::default()),
@@ -2326,7 +2306,6 @@ mod probe_swr_tests {
                 sessions,
                 package: "test".into(),
                 activation: "1".into(),
-                basis: "test-basis".into(),
             })
         }
     }
@@ -2359,6 +2338,102 @@ mod probe_swr_tests {
                 }
             ]
         })
+    }
+
+    #[tokio::test]
+    async fn reconfiguration_discards_results_and_releases_readers_of_the_previous_commands() {
+        let env = TestEnv::new().await;
+        let runtime = ExternalRuntime::Native(NativeRuntime::Antigravity);
+        let probes = Arc::new(AtomicUsize::new(0));
+        let external = env.external(Arc::new(move |_, work, _| {
+            let probe = probes.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move {
+                Ok(match work {
+                    DiscoverWork::Runtime(_) => catalog_value(&format!("probe-{probe}")),
+                    DiscoverWork::UsageLimits(_) => usage_value(probe as f64),
+                })
+            })
+        }));
+        let command = |executable: &str| {
+            serde_json::from_value(serde_json::json!({
+                "runtimes": {"antigravity": true},
+                "commands": {"antigravity": {"executable": executable}},
+            }))
+            .unwrap()
+        };
+        let read = |external: Arc<External>, read| {
+            let (cwd, runtime) = (env.cwd.clone(), Some(runtime.clone()));
+            async move {
+                external
+                    .catalog(cwd, runtime, read, CancellationToken::new())
+                    .await
+            }
+        };
+        let usage = || {
+            external.usage_limits(
+                env.cwd.clone(),
+                runtime.clone(),
+                false,
+                CancellationToken::new(),
+            )
+        };
+
+        let (models, _, _) = read(external.clone(), catalog::Read::Resolve)
+            .await
+            .unwrap();
+        assert_eq!(models[0]["models"]["models"][0]["id"], "probe-0");
+        assert_eq!(usage().await.unwrap()["limits"][0]["usedPercent"], 1.0);
+
+        external.reconfigure(Some(command("/second/agy"))).unwrap();
+        let (models, refreshing, _) = read(external.clone(), catalog::Read::Snapshot)
+            .await
+            .unwrap();
+        assert!(models.is_empty() && refreshing);
+        let (models, _, _) = read(external.clone(), catalog::Read::Resolve)
+            .await
+            .unwrap();
+        assert_eq!(models[0]["models"]["models"][0]["id"], "probe-2");
+        assert_eq!(usage().await.unwrap()["limits"][0]["usedPercent"], 3.0);
+
+        external.reconfigure(Some(command("/third/agy"))).unwrap();
+        let mut overtaken = Box::pin(read(external.clone(), catalog::Read::Resolve));
+        assert!(futures_util::poll!(&mut overtaken).is_pending());
+        external.reconfigure(Some(command("/fourth/agy"))).unwrap();
+        read(external.clone(), catalog::Read::Resolve)
+            .await
+            .unwrap();
+        assert!(matches!(overtaken.await, Err(Error::Invalid(_))));
+        let (models, _, _) = read(external.clone(), catalog::Read::Snapshot)
+            .await
+            .unwrap();
+        assert!(
+            !models.is_empty(),
+            "an overtaken reader evicted the catalog"
+        );
+        external.finish().await.unwrap();
+
+        let probing = Arc::new(tokio::sync::Notify::new());
+        let started = probing.clone();
+        let blocked = env.external(Arc::new(move |_, _, cancel| {
+            started.notify_one();
+            Box::pin(async move {
+                cancel.cancelled().await;
+                Err(Error::Cancelled)
+            })
+        }));
+        blocked.reconfigure(Some(command("/second/agy"))).unwrap();
+        let waiting = tokio::spawn(read(blocked.clone(), catalog::Read::Resolve));
+        probing.notified().await;
+        blocked.reconfigure(Some(command("/third/agy"))).unwrap();
+        read(blocked.clone(), catalog::Read::Snapshot)
+            .await
+            .unwrap();
+        let released = tokio::time::timeout(Duration::from_secs(5), waiting)
+            .await
+            .expect("a reader of superseded commands must not wait for the new ones")
+            .unwrap();
+        assert!(matches!(released, Err(Error::Invalid(_))));
+        blocked.finish().await.unwrap();
     }
 
     #[tokio::test]

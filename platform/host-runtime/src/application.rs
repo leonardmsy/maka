@@ -185,6 +185,13 @@ pub trait NativeOwner: Send + Sync + 'static {
     fn execution_basis(&self) -> Option<Value> {
         None
     }
+    /// Continue this activation under another validated configuration instead of
+    /// replacing it. Must not block. Returning true attests that the whole
+    /// configuration is in effect; false changes nothing and retires the owner.
+    /// An owner that attests an execution_basis must include what changes here.
+    fn reconfigure(&self, _configuration: &Value) -> bool {
+        false
+    }
     /// Fence independent producers only when all accepted background work has
     /// settled. Must not block. The returned guard prevents new background
     /// admissions until commit; dropping it resumes ordinary admission.

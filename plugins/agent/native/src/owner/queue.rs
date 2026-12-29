@@ -77,6 +77,8 @@ enum BlockScope {
     Activation,
     /// Blocked until a Queue topic commit advances `AdmissionEpochs::queue`.
     Queue { epoch: u64 },
+    /// Blocked until a capability source advances `AdmissionEpochs::sources`.
+    Sources { epoch: u64 },
 }
 
 struct BlockedAdmission {
@@ -86,11 +88,12 @@ struct BlockedAdmission {
 }
 
 impl BlockedAdmission {
-    fn is_parked(&self, request: &RequestId, queue_epoch: u64) -> bool {
+    fn is_parked(&self, request: &RequestId, epochs: AdmissionEpochs) -> bool {
         &self.request == request
             && match self.scope {
                 BlockScope::Activation => true,
-                BlockScope::Queue { epoch } => epoch == queue_epoch,
+                BlockScope::Queue { epoch } => epoch == epochs.queue,
+                BlockScope::Sources { epoch } => epoch == epochs.sources,
             }
     }
 }
@@ -143,7 +146,7 @@ impl Admissions {
         &self,
         session: &str,
         request: &RequestId,
-        queue_epoch: u64,
+        epochs: AdmissionEpochs,
         now: Instant,
     ) -> bool {
         self.deferred
@@ -152,7 +155,7 @@ impl Admissions {
             || self
                 .blocked
                 .get(session)
-                .is_some_and(|blocked| blocked.is_parked(request, queue_epoch))
+                .is_some_and(|blocked| blocked.is_parked(request, epochs))
             || self
                 .retries
                 .get(session)
@@ -268,52 +271,53 @@ fn settle_admission(
             );
         }
         Err(AdmissionError::BlockedUntilQueueChange(error)) => {
-            admissions.deferred.remove(&session);
-            admissions.retries.remove(&session);
-            let already_logged = admissions.blocked.get(&session).is_some_and(|entry| {
-                entry.request == request
-                    && matches!(entry.scope, BlockScope::Queue { .. })
-                    && entry.error == error
-            });
-            if !already_logged {
-                tracing::warn!(
-                    %session,
-                    %error,
-                    "Queued admission is blocked until the queue changes"
-                );
-            }
-            admissions.blocked.insert(
-                session,
-                BlockedAdmission {
-                    request,
-                    scope: BlockScope::Queue {
-                        epoch: attempt.queue,
-                    },
-                    error,
-                },
-            );
+            let scope = BlockScope::Queue {
+                epoch: attempt.queue,
+            };
+            block_admission(admissions, session, request, scope, error);
+        }
+        Err(AdmissionError::BlockedUntilSourceChange(error)) => {
+            let scope = BlockScope::Sources {
+                epoch: attempt.sources,
+            };
+            block_admission(admissions, session, request, scope, error);
         }
         Err(AdmissionError::Permanent(error)) => {
-            admissions.deferred.remove(&session);
-            admissions.retries.remove(&session);
-            let already_logged = admissions.blocked.get(&session).is_some_and(|entry| {
-                entry.request == request
-                    && entry.scope == BlockScope::Activation
-                    && entry.error == error
-            });
-            if !already_logged {
-                tracing::warn!(%session, %error, "Queued admission is permanently blocked");
-            }
-            admissions.blocked.insert(
-                session,
-                BlockedAdmission {
-                    request,
-                    scope: BlockScope::Activation,
-                    error,
-                },
-            );
+            block_admission(admissions, session, request, BlockScope::Activation, error);
         }
     }
+}
+
+fn block_admission(
+    admissions: &mut Admissions,
+    session: String,
+    request: RequestId,
+    scope: BlockScope,
+    error: String,
+) {
+    admissions.deferred.remove(&session);
+    admissions.retries.remove(&session);
+    let already_logged = admissions.blocked.get(&session).is_some_and(|entry| {
+        entry.request == request
+            && std::mem::discriminant(&entry.scope) == std::mem::discriminant(&scope)
+            && entry.error == error
+    });
+    if !already_logged {
+        let until = match scope {
+            BlockScope::Activation => "a new Agent activation",
+            BlockScope::Queue { .. } => "the queue changes",
+            BlockScope::Sources { .. } => "a capability source changes",
+        };
+        tracing::warn!(%session, %error, until, "Queued admission is blocked");
+    }
+    admissions.blocked.insert(
+        session,
+        BlockedAdmission {
+            request,
+            scope,
+            error,
+        },
+    );
 }
 
 impl Owner {
@@ -758,7 +762,7 @@ impl Owner {
                 {
                     pending.insert(session.clone(), request.clone());
                 }
-                if admissions.is_skipped(&session, &request, attempt.queue, now) {
+                if admissions.is_skipped(&session, &request, attempt, now) {
                     continue;
                 }
                 let is_goal = matches!(entry.request.spec.trigger, Trigger::Goal { .. });
@@ -930,12 +934,10 @@ impl Owner {
                 && queued.spec.budget_basis.is_none()
                 && matches!(&queued.spec.trigger, Trigger::Message { .. }) =>
             {
-                // Executors are captured once per activation; a disabled runtime
-                // or invalid selection cannot heal until a new activation starts.
                 let accepted = self
                     .executors
                     .select(selection.clone())
-                    .map_err(AdmissionError::Permanent)?
+                    .map_err(AdmissionError::BlockedUntilSourceChange)?
                     .accepted;
                 let current = ContentBlob::json(&accepted)
                     .map_err(|error| AdmissionError::Permanent(error.to_string()))?;
@@ -1802,18 +1804,23 @@ mod tests {
             current,
             outcome(
                 "s1",
-                "req-codex",
+                "req-mismatch",
                 attempt,
                 Err(AdmissionError::Permanent(
-                    "External agent runtime is not enabled: codex".into(),
+                    "agent_goal_budget_basis_mismatch".into(),
                 )),
             ),
             start,
         );
         assert_eq!(admissions.retry_at(start), None);
         admissions.deferred.clear();
-        assert!(admissions.is_skipped("s1", &req("req-codex"), current.queue + 10, start));
-        assert!(!admissions.is_skipped("s1", &req("req-next"), current.queue + 10, start));
+        let later = AdmissionEpochs {
+            queue: current.queue + 10,
+            sources: current.sources + 10,
+            ..current
+        };
+        assert!(admissions.is_skipped("s1", &req("req-mismatch"), later, start));
+        assert!(!admissions.is_skipped("s1", &req("req-next"), later, start));
         admissions.retain_pending(
             &BTreeSet::new(),
             &BTreeMap::from([("s1".into(), req("req-next"))]),
@@ -1839,8 +1846,32 @@ mod tests {
             start,
         );
         admissions.deferred.clear();
-        assert!(admissions.is_skipped("s-arch", &req("req-1"), 3, start));
-        assert!(!admissions.is_skipped("s-arch", &req("req-1"), 4, start));
+        assert!(admissions.is_skipped("s-arch", &req("req-1"), q_epochs, start));
+        let queue_changed = AdmissionEpochs {
+            queue: 4,
+            ..q_epochs
+        };
+        assert!(!admissions.is_skipped("s-arch", &req("req-1"), queue_changed, start));
+
+        settle_admission(
+            &mut admissions,
+            q_epochs,
+            outcome(
+                "s-codex",
+                "req-1",
+                q_epochs,
+                Err(AdmissionError::BlockedUntilSourceChange(
+                    "External agent runtime is not enabled: codex".into(),
+                )),
+            ),
+            start,
+        );
+        assert!(admissions.is_skipped("s-codex", &req("req-1"), queue_changed, start));
+        let sources_changed = AdmissionEpochs {
+            sources: 1,
+            ..q_epochs
+        };
+        assert!(!admissions.is_skipped("s-codex", &req("req-1"), sources_changed, start));
     }
 
     #[test]
@@ -1872,7 +1903,12 @@ mod tests {
                 admissions.retry_at(now),
                 Some(now + Duration::from_secs(secs))
             );
-            assert!(admissions.is_skipped("s1", &req("req-1"), 0, now + Duration::from_millis(5)));
+            assert!(admissions.is_skipped(
+                "s1",
+                &req("req-1"),
+                epochs,
+                now + Duration::from_millis(5)
+            ));
             if i == 0 || now.saturating_duration_since(t0) >= RETRY_LOG_INTERVAL {
                 assert_eq!(entry.suppressed_logs, 0);
                 assert_eq!(entry.last_logged_at, now);
@@ -1926,7 +1962,7 @@ mod tests {
             Duration::from_secs(30)
         );
         assert_eq!(admissions.retries["s1"].suppressed_logs, 1);
-        assert!(!admissions.is_skipped("s1", &req("req-1"), 0, wake_at));
+        assert!(!admissions.is_skipped("s1", &req("req-1"), after_source, wake_at));
 
         // Persisting failure at the new sources epoch resumes backoff without spinning.
         let post_wake = wake_at + Duration::from_millis(5);
@@ -1944,7 +1980,7 @@ mod tests {
         assert!(admissions.is_skipped(
             "s1",
             &req("req-1"),
-            0,
+            after_source,
             post_wake + Duration::from_millis(5)
         ));
         assert_eq!(

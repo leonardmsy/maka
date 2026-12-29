@@ -651,7 +651,19 @@ impl Owner {
             .filter(|i| !i.disabled)
             .cloned()
             .collect::<Vec<_>>();
-        self.runtime.install(plan);
+        let owned = &self.owned;
+        self.runtime
+            .install_with(plan, |activation, configuration| {
+                owned
+                    .get(activation.instance())
+                    .and_then(|owned| owned.lifecycle.native_owner())
+                    .is_some_and(|native| {
+                        std::panic::catch_unwind(AssertUnwindSafe(|| {
+                            native.reconfigure(configuration)
+                        }))
+                        .unwrap_or(false)
+                    })
+            });
         self.pending = instances
             .into_iter()
             .filter(|i| {
@@ -1552,8 +1564,9 @@ impl Owner {
             .get(capability.provider().instance())
             .ok_or("provider has no captured imports")?;
         // A registration fixes the provider, export, contract and static imports.
-        // Own exports omit native identity. Recheck native facts on every capture:
-        // an owner may no longer be able to attest to its captured resources.
+        // Own exports omit native identity, and configuration, which an owner may
+        // change in place. Recheck native facts on every capture: an owner may no
+        // longer be able to attest to its captured resources.
         let (native, registration) = if capability.consumer() == capability.provider() {
             (None, None)
         } else if let Some(owner) = owned.lifecycle.native_owner() {
@@ -1585,11 +1598,13 @@ impl Owner {
                     )
                 })
                 .collect();
+            let configuration =
+                (capability.consumer() != capability.provider()).then_some(&instance.configuration);
             let static_bindings: BTreeMap<_, _> = instance.static_bindings().collect();
             let mut basis = serde_json::json!({
                 "identity": instance.identity, "parent": instance.parent,
                 "package": instance.package, "disabled": instance.disabled,
-                "configuration": instance.configuration, "entry": instance.entry,
+                "configuration": configuration, "entry": instance.entry,
                 "bindings": static_bindings, "exports": instance.exports,
                 "imports": imports, "export": capability.export(), "contract": contract.as_ref(),
                 "native": native,

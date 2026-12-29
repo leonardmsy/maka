@@ -283,10 +283,12 @@ pub(super) enum AdmissionError {
     /// Blocked until a Queue topic commit occurs (for example, restoring an
     /// archived session commits with `CommitTopic::Queue`).
     BlockedUntilQueueChange(String),
+    /// Blocked until a capability source changes (for example, enabling the
+    /// selected external runtime).
+    BlockedUntilSourceChange(String),
     /// Cannot succeed for this request within the current activation (for
-    /// example, a disabled executor/runtime or an immutable persisted-state
-    /// mismatch). Only replacing/cancelling the request or starting a new
-    /// activation can unblock it.
+    /// example, an immutable persisted-state mismatch). Only replacing/cancelling
+    /// the request or starting a new activation can unblock it.
     Permanent(String),
 }
 impl From<String> for AdmissionError {
@@ -304,6 +306,7 @@ impl From<AdmissionError> for String {
         match error {
             AdmissionError::Retry(message)
             | AdmissionError::BlockedUntilQueueChange(message)
+            | AdmissionError::BlockedUntilSourceChange(message)
             | AdmissionError::Permanent(message) => message,
         }
     }
@@ -313,6 +316,7 @@ impl std::fmt::Display for AdmissionError {
         let message = match self {
             Self::Retry(message)
             | Self::BlockedUntilQueueChange(message)
+            | Self::BlockedUntilSourceChange(message)
             | Self::Permanent(message) => message,
         };
         formatter.write_str(message)
@@ -638,7 +642,7 @@ impl Owner {
         let executors = crate::executor::Executors::capture_with_router(
             &context,
             &settings.executors,
-            settings.external.as_ref(),
+            settings.external.take(),
             inference_router.clone(),
         )?;
         let private_paths = resources.private_paths.into_iter().chain(
@@ -2024,6 +2028,27 @@ impl Owner {
             _producer: producer,
             stop: self.stop.clone(),
         }))
+    }
+    pub fn reconfigure(&self, configuration: &Value) -> bool {
+        if self.store.checkpoint_execution().is_some() {
+            return false;
+        }
+        let Ok(mut next) = Configuration::deserialize(configuration) else {
+            return false;
+        };
+        let external = next.external.take();
+        if next != self.settings {
+            return false;
+        }
+        let Ok(root) = self.store.owned_root() else {
+            return false;
+        };
+        if let Err(error) = self.executors.reconfigure_external(external) {
+            tracing::warn!(%error, "External runtime configuration requires a new Agent activation");
+            return false;
+        }
+        root.capability_source_changed();
+        true
     }
     pub fn retiring(&self) {
         self.retiring.cancel();

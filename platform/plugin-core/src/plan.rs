@@ -141,6 +141,13 @@ impl Instance {
         }
     }
 
+    pub(crate) fn differs_only_in_configuration(&self, other: &Self) -> bool {
+        ActivationBasis {
+            configuration: &other.configuration,
+            ..self.activation_basis()
+        } == other.activation_basis()
+    }
+
     pub fn dependencies(&self) -> impl Iterator<Item = Dependency<'_>> {
         self.parent.iter().map(Dependency::Local).chain(
             self.entry

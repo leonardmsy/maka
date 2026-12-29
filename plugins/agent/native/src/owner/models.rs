@@ -89,7 +89,7 @@ impl Owner {
         read: CatalogRead,
         cancellation: &CancellationToken,
     ) -> Result<(Vec<ModelChoice>, bool, bool), ExecutorError> {
-        if !self.executors.contains("external") {
+        if self.executors.external_runtimes().is_empty() {
             return Ok((Vec::new(), false, false));
         }
         let Some(cwd) = self.external_cwd().await.map_err(ExecutorError::Provider)? else {

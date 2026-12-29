@@ -22,4 +22,5 @@ mod windows_sandbox;
 mod cleanup_recovery;
 mod contract_width_subtyping;
 mod idle_status;
+mod reconfiguration;
 mod remote_host;
