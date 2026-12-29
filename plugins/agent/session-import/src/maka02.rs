@@ -30,18 +30,19 @@ use crate::{
 use maka_capabilities::filesystem::database::{Cell, Query, Read, Table};
 use serde::Deserialize;
 use std::path::Path;
-use wire::decode;
+pub(crate) use wire::decode;
 
 pub(crate) const DATABASE: &str = "runtime.sqlite";
 const NO_ROWS: &str = "SELECT NULL WHERE ?1 IS NULL";
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct Header {
-    cwd: Option<String>,
+pub(crate) struct Header {
+    pub cwd: Option<String>,
     role: Option<String>,
     #[serde(default)]
     labels: Vec<String>,
+    revision_state: Option<Progress>,
     conversation_copy: Option<ConversationCopy>,
     transcript_ledger_version: Option<u64>,
 }
@@ -59,7 +60,7 @@ enum Progress {
 }
 
 impl Header {
-    fn is_listed(&self) -> bool {
+    pub fn is_listed(&self) -> bool {
         self.role.is_none()
             && self.transcript_ledger_version != Some(0)
             && !self.labels.iter().any(|label| {
@@ -74,6 +75,14 @@ impl Header {
                 .conversation_copy
                 .as_ref()
                 .is_none_or(|copy| copy.state != Some(Progress::Preparing))
+    }
+
+    pub fn is_copy(&self) -> bool {
+        self.conversation_copy.is_some()
+    }
+
+    pub fn is_unfinished_edit(&self) -> bool {
+        self.revision_state == Some(Progress::Preparing)
     }
 }
 
@@ -163,7 +172,7 @@ impl Chat {
     }
 }
 
-async fn tables<const N: usize>(
+pub(crate) async fn tables<const N: usize>(
     views: &(impl ReadSource + ?Sized),
     root: &str,
     queries: Vec<Query>,

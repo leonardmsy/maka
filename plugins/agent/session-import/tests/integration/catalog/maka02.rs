@@ -18,7 +18,7 @@
  */
 
 //! The SQL file holds a chat that the old app wrote itself.
-use super::{DatabaseSource, Records, owner};
+use super::{DatabaseSource, Records, owner, query};
 use maka_agent_facts::{
     history_snapshot::HistoricalRole,
     model::{ModelPart, TextKind, ToolInput},
@@ -29,6 +29,7 @@ use maka_capabilities::filesystem::{
 };
 use maka_session_import::{
     Error, ExactContent, ExactMessage, ExactPart, ExactRecord, MediaBody,
+    catalog::{Page, Query},
     source::{Location, Selection, Source},
 };
 use serde_json::{Value, json};
@@ -151,6 +152,13 @@ impl Old {
                 .unwrap()
                 .bind_scope(&owner()),
         }
+    }
+
+    async fn list(&self, query: Query) -> Page {
+        self.source
+            .catalog(&self.views().await, query)
+            .await
+            .unwrap()
     }
 
     async fn read(&self, session: &str) -> Result<Chat, Error> {
@@ -581,8 +589,12 @@ async fn opens_only_files_inside_the_data_folder() {
     assert!(matches!(old.read(CHAT_OF_0_1).await, Err(Error::Read(_))));
 }
 
+fn ids(page: &Page) -> Vec<&str> {
+    page.entries.iter().map(|entry| entry.id.as_str()).collect()
+}
+
 #[tokio::test]
-async fn reads_only_chats_that_0_2_listed() {
+async fn lists_and_reads_only_chats_that_0_2_listed() {
     let old = Old::empty();
     old.session("plain", 10, None, json!({}));
     old.session("subagent", 20, None, json!({}));
@@ -610,4 +622,64 @@ async fn reads_only_chats_that_0_2_listed() {
         old.session(id, 60, None, header);
         assert!(matches!(old.read(id).await, Err(Error::Unsupported(_))));
     }
+    assert_eq!(ids(&old.list(query()).await), ["plain"]);
+}
+
+#[tokio::test]
+async fn lists_the_newest_finished_version_of_an_edited_chat() {
+    let old = Old::empty();
+    let copied = json!({"conversationCopy": {"state": "committed"}});
+    for (id, last, header) in [
+        ("edited", 30, json!({})),
+        ("edited-2", 40, json!({"revisionState": "committed"})),
+        ("edited-3", 50, json!({"revisionState": "preparing"})),
+        ("edited-4", 70, copied.clone()),
+    ] {
+        old.session(id, last, Some("edited"), header);
+    }
+    old.session("branch", 3, None, copied);
+    old.session("empty", 80, None, json!({}));
+    old.execute(
+        "runtime.sqlite",
+        "UPDATE session_metadata SET last_message_at=NULL WHERE session_id IN ('branch','edited-4','empty')",
+    );
+    let page = old.list(query()).await;
+    assert_eq!(ids(&page), ["edited-2", "branch"]);
+    assert_eq!(page.entries[1].updated_at, Some(2));
+}
+
+#[tokio::test]
+async fn pages_through_chats_and_keeps_a_damaged_one() {
+    let old = Old::empty();
+    old.session("first", 30, None, json!({"cwd": "/work"}));
+    old.session("archived", 20, None, json!({"isArchived": true}));
+    old.session("damaged", 10, None, json!({}));
+    old.execute(
+        "runtime.sqlite",
+        "UPDATE session_metadata SET payload_json='{' WHERE session_id='damaged'",
+    );
+    let one = || Query {
+        limit: 1,
+        ..query()
+    };
+    let page = old.list(one()).await;
+    assert_eq!(ids(&page), ["first"]);
+    assert_eq!(page.entries[0].cwd.as_deref(), Some("/work"));
+    let page = old
+        .list(Query {
+            cursor: page.next,
+            ..one()
+        })
+        .await;
+    assert_eq!(ids(&page), ["damaged"]);
+    assert!(page.next.is_none());
+    assert!(matches!(old.read("damaged").await, Err(Error::Json(_))));
+    let page = old
+        .list(Query {
+            include_archived: true,
+            ..query()
+        })
+        .await;
+    assert_eq!(ids(&page), ["first", "archived", "damaged"]);
+    assert!(page.entries[1].archived);
 }
