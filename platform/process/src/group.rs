@@ -272,27 +272,62 @@ pub(crate) fn reap_orphan(pid: Pid, runtime: Option<tokio::runtime::Handle>) {
 }
 
 pub(crate) async fn wait_group_closed(pid: Pid) -> io::Result<()> {
-    tokio::time::timeout(Duration::from_secs(2), async {
-        loop {
-            // SAFETY: pid is positive and signal zero only observes; a reused group can only delay closure.
-            let result = unsafe { libc::kill(-pid.as_raw_nonzero().get(), 0) };
-            if result != 0 {
-                let error = io::Error::last_os_error();
-                if error.raw_os_error() == Some(libc::ESRCH) {
-                    return Ok(());
-                }
-                if error.raw_os_error() != Some(libc::EPERM) {
-                    return Err(io::Error::new(
-                        error.kind(),
-                        format!("observe process group cleanup: {error}"),
-                    ));
-                }
+    tokio::select! {
+        biased;
+        vanished = wait_group_vanished(pid) => vanished,
+        dead = wait_group_dead(pid) => dead,
+    }
+}
+
+async fn wait_group_vanished(pid: Pid) -> io::Result<()> {
+    loop {
+        // SAFETY: pid is positive and signal zero only observes; a reused group can only delay closure.
+        let result = unsafe { libc::kill(-pid.as_raw_nonzero().get(), 0) };
+        if result != 0 {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() == Some(libc::ESRCH) {
+                return Ok(());
             }
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            if error.raw_os_error() != Some(libc::EPERM) {
+                return Err(io::Error::new(
+                    error.kind(),
+                    format!("observe process group cleanup: {error}"),
+                ));
+            }
         }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+async fn wait_group_dead(pid: Pid) -> io::Result<()> {
+    let mut dead = Ok(false);
+    // The pauses add up to the 2 s limit; init usually reaps within the first, before any procfs scan.
+    for pause in [10, 40, 150, 300, 500, 1000] {
+        tokio::time::sleep(Duration::from_millis(pause)).await;
+        dead = group_is_dead(pid).await;
+        if matches!(dead, Ok(true)) {
+            return Ok(());
+        }
+    }
+    Err(match dead {
+        Err(error) => io::Error::new(
+            error.kind(),
+            format!("process group exit is unconfirmed: {error}"),
+        ),
+        Ok(_) => io::Error::other("process group exit is unconfirmed"),
     })
-    .await
-    .map_err(|_| io::Error::other("process group exit is unconfirmed"))?
+}
+
+#[cfg(target_os = "linux")]
+async fn group_is_dead(pid: Pid) -> io::Result<bool> {
+    tokio::task::spawn_blocking(move || crate::lifetime::group_is_dead(pid.as_raw_nonzero().get()))
+        .await
+        .map_err(io::Error::other)?
+}
+
+#[cfg(not(target_os = "linux"))]
+async fn group_is_dead(_: Pid) -> io::Result<bool> {
+    Ok(false)
 }
 impl Drop for Group {
     fn drop(&mut self) {
@@ -316,9 +351,10 @@ impl Drop for Group {
 mod tests {
     use super::Group;
     use rustix::io::Errno;
-    use rustix::process::{Pid, test_kill_process};
+    #[cfg(target_os = "linux")]
+    use std::os::unix::process::{CommandExt, ExitStatusExt};
     use std::{process::Stdio, time::Duration};
-    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::process::Command;
     use tokio::time::timeout;
 
@@ -326,27 +362,41 @@ mod tests {
     async fn wait_reaps_root_and_closes_group_with_orphaned_descendant() {
         let mut command = Command::new("sh");
         command
-            .args([
-                "-c",
-                "sleep 30 </dev/null >/dev/null 2>&1 & echo $!; exit 42",
-            ])
+            .args(["-c", "sleep 30 </dev/null 2>/dev/null & exit 42"])
             .stdout(Stdio::piped());
         let (mut group, streams) = Group::spawn(command).unwrap();
-        let mut stdout = BufReader::new(streams.stdout.unwrap());
-        let mut line = String::new();
-        timeout(Duration::from_secs(5), stdout.read_line(&mut line))
-            .await
-            .unwrap()
-            .unwrap();
-        let descendant = Pid::from_raw(line.trim().parse().unwrap()).unwrap();
+        let stdout = streams.stdout.unwrap();
         timeout(Duration::from_secs(5), group.root_exited())
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(test_kill_process(descendant), Ok(()));
+        // The descendant holds the last writer, so end of file proves its exit even while it is a zombie.
+        let read = || rustix::io::read(&stdout, &mut [0_u8; 1]);
+        assert_eq!(read(), Err(Errno::AGAIN));
 
         assert_eq!(group.wait().await.unwrap().code(), Some(42));
-        assert_eq!(test_kill_process(descendant), Err(Errno::SRCH));
+        assert_eq!(read(), Ok(0));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn wait_closes_group_with_unreaped_dead_member() {
+        let (mut group, _streams) = Group::spawn(Command::new("true")).unwrap();
+        let mut member = std::process::Command::new("sleep")
+            .arg("30")
+            .process_group(group.pid().as_raw_nonzero().get())
+            .spawn()
+            .unwrap();
+        timeout(Duration::from_secs(5), group.root_exited())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!super::group_is_dead(group.pid()).await.unwrap());
+
+        let status = timeout(Duration::from_secs(5), group.wait()).await.unwrap();
+
+        assert!(status.unwrap().success());
+        assert_eq!(member.wait().unwrap().signal(), Some(libc::SIGKILL));
     }
 
     #[tokio::test]

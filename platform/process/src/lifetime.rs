@@ -30,6 +30,8 @@ use std::io;
 #[cfg(target_os = "linux")]
 #[path = "lifetime/linux.rs"]
 mod native;
+#[cfg(target_os = "linux")]
+pub(crate) use native::group_is_dead;
 #[cfg(target_os = "macos")]
 #[path = "lifetime/macos.rs"]
 mod native;

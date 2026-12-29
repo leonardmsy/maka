@@ -84,6 +84,56 @@ fn inspect(pid: u32, expected: u64) -> io::Result<Status> {
     Ok(Status::Alive)
 }
 
+/// Zombies keep the group ID occupied until their parent reaps them, which a
+/// container's PID 1 may never do. An empty group is not reported as dead.
+pub(crate) fn group_is_dead(group: i32) -> io::Result<bool> {
+    origin()?;
+    if fs::read_to_string("/proc/self/mounts")?.contains("hidepid=") {
+        return Err(unobservable("procfs hides processes of other users"));
+    }
+    // A member that rejected SIGKILL can fork behind the first listing and exit.
+    match dead_members(group)? {
+        Some(dead) if !dead.is_empty() => Ok(dead_members(group)? == Some(dead)),
+        _ => Ok(false),
+    }
+}
+
+/// None if any member can still run.
+fn dead_members(group: i32) -> io::Result<Option<Vec<u32>>> {
+    let mut dead = Vec::new();
+    for entry in fs::read_dir("/proc")? {
+        let Some(pid) = entry?
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse().ok())
+        else {
+            continue;
+        };
+        // Kernel threads report group 0, which rustix's getpgid cannot represent.
+        // SAFETY: getpgid takes an integer argument and only observes.
+        let member_of = unsafe { libc::getpgid(pid as libc::pid_t) };
+        if member_of < 0 {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() == Some(libc::ESRCH) {
+                continue;
+            }
+            return Err(error);
+        }
+        if member_of != group {
+            continue;
+        }
+        let Some(handle) = open(pid)? else {
+            continue;
+        };
+        // Unlike a zombie state in stat, this also covers the member's other threads.
+        if !exited(&handle)? {
+            return Ok(None);
+        }
+        dead.push(pid);
+    }
+    Ok(Some(dead))
+}
+
 fn open(pid: u32) -> io::Result<Option<OwnedFd>> {
     // SAFETY: pidfd_open takes integer arguments and returns a fresh owned fd.
     // Unlike /proc visibility, ESRCH here refers to this actual PID namespace.

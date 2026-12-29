@@ -46,6 +46,8 @@ For foreground / container runs without a service manager:
 maka host serve
 ```
 
+In a container, run it under an init process that reaps orphans, such as `docker run --init`. Otherwise dead processes accumulate until the container reaches its process limit.
+
 ## 2. Connect via Maka Server (Recommended for Tailscale / LAN)
 
 A Maka Server gives you a fleet directory, built-in relay, optional session mirror, and Web console. You can either turn on the **Built-in Maka Server** in Maka Desktop (**Settings -> Remote Access**) or run a standalone server on a machine reachable over Tailscale/VPN:
