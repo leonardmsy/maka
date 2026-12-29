@@ -19,6 +19,8 @@
 
 #[path = "support/acp_release.rs"]
 mod acp_release;
+#[path = "external_jobs/live_configuration.rs"]
+mod live_configuration;
 use crate::host_support as host;
 
 use futures_util::FutureExt;
@@ -189,6 +191,15 @@ impl Controller {
         Ok(Descriptor {
             resource_ref: resource,
         })
+    }
+    fn assert_no_interrupt(&self, label: &str) {
+        let events = self.events();
+        assert!(
+            !events
+                .iter()
+                .any(|e| e["job"] == label && e["kind"] == "interrupt"),
+            "{events:?}"
+        );
     }
     fn assert_submissions(&self, jobs: usize, resumes: usize) {
         let events = self.events();
@@ -449,7 +460,6 @@ impl Rig {
         assert_eq!(external["configured"], false);
         let source = query(sdk, "management", "read", json!({})).await?;
         let target = &external["target"];
-        let original_epoch = anchor.catalogue().describe("agent")?.registration_epoch;
         let status = HostClient::status(
             self.endpoint
                 .as_deref()
@@ -504,14 +514,11 @@ impl Rig {
         assert_eq!(configured["status"], "committed", "{configured}");
         let committed: DeploymentRef = serde_json::from_value(configured["value"].clone())
             .map_err(|error| error.to_string())?;
-        loop {
-            anchor.refresh().await?;
-            let current = anchor.catalogue().describe("agent")?.registration_epoch;
-            if current.is_some() && current != original_epoch {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
+        observe_runtime(self, anchor, runtime, true)
+            .await?
+            .close()
+            .await?;
+        self.clients.pop();
         Ok(committed)
     }
     async fn resource(&mut self, pid: u64) -> Result<Descriptor> {
@@ -1076,6 +1083,29 @@ async fn configured_case(
     }
 }
 
+async fn observe_runtime(
+    rig: &mut Rig,
+    anchor: &mut HostClient,
+    runtime: &str,
+    enabled: bool,
+) -> Result<Client> {
+    let mut tick = tokio::time::interval(Duration::from_millis(20));
+    loop {
+        tick.tick().await;
+        let client = connect_sdk(rig, anchor).await?;
+        if let Ok(agents) = query(&client, "agent", "externalAgents", json!({"inspect":true})).await
+            && agents["runtimes"].as_array().is_some_and(|rows| {
+                rows.iter()
+                    .any(|row| row["id"] == runtime && row["enabled"] == enabled)
+            })
+        {
+            anchor.refresh().await?;
+            return Ok(client);
+        }
+        client.close().await?;
+        rig.clients.pop();
+    }
+}
 async fn connect_sdk(rig: &mut Rig, anchor: &HostClient) -> Result<Client> {
     let client = Client::new(
         HostClient::connect(
@@ -2486,7 +2516,6 @@ async fn antigravity_can_continue_after_host_restarts_during_a_prompt() {
             .await?;
             let target = &external["target"];
             let source = query(&recovery, "management", "read", json!({})).await?;
-            let original_epoch = reopened.catalogue().describe("agent")?.registration_epoch;
             let mut setting = target["path"]
                 .as_array()
                 .ok_or("external target path missing")?
@@ -2505,18 +2534,13 @@ async fn antigravity_can_continue_after_host_restarts_during_a_prompt() {
             )
             .await?;
             assert_eq!(changed["status"], "committed", "{changed}");
-            phase("apply the disabled Antigravity runtime", async {
-                loop {
-                    reopened.refresh().await?;
-                    let epoch = reopened.catalogue().describe("agent")?.registration_epoch;
-                    if epoch.is_some() && epoch != original_epoch {
-                        break;
-                    }
-                    tokio::task::yield_now().await;
-                }
-                Ok(())
-            })
+            let current = phase(
+                "apply the disabled Antigravity runtime",
+                observe_runtime(&mut rig, &mut reopened, "antigravity", false),
+            )
             .await?;
+            current.close().await?;
+            rig.clients.pop();
             recovery.close().await?;
             rig.clients.pop();
             phase("quit reopened Host", rig.hosts[1].quit(&mut reopened)).await?;
@@ -4798,7 +4822,6 @@ rl.on('line', (line) => {
         assert_eq!(rejected["status"], "rejected", "{rejected}");
 
         // 2. First-time add from external: null succeeds with configureBatch.
-        let original_epoch = anchor.catalogue().describe("agent")?.registration_epoch;
         let mut v2_path = target_path.clone();
         v2_path.extend(["acpAgents".into(), "mock-v2".into()]);
         let mut v1_path = target_path.clone();
@@ -4847,18 +4870,10 @@ rl.on('line', (line) => {
         .await?;
         assert_eq!(committed["status"], "committed", "{committed}");
         let new_source_ref = committed["value"].clone();
-        loop {
-            anchor.refresh().await?;
-            let current = anchor.catalogue().describe("agent")?.registration_epoch;
-            if current.is_some() && current != original_epoch {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
 
         bootstrap.close().await?;
         rig.clients.pop();
-        let sdk = connect_sdk(&mut rig, &anchor).await?;
+        let sdk = observe_runtime(&mut rig, &mut anchor, "mock-v2", true).await?;
 
         // 3. Ordinary agent.externalAgents status query must never expose env secrets.
         let status = query(&sdk, "agent", "externalAgents", json!({"inspect": true})).await?;

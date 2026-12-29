@@ -537,7 +537,13 @@ impl Owner {
                         if let Some(exit) = self.interrupt_lost_bridge(&state, &claim, &view).await? {
                             return Ok(std::ops::ControlFlow::Break(exit));
                         }
-                        let mut backend = match self.executors.restore(accepted) {
+                        let launched = view.external.as_ref().is_some_and(|task| task.admitted);
+                        let restored = if launched {
+                            self.executors.restore(accepted)
+                        } else {
+                            self.executors.restore_enabled(accepted)
+                        };
+                        let mut backend = match restored {
                             Ok(backend) => backend,
                             Err(error @ crate::executor::RestoreError::Changed)
                                 if accepted.selection.executor == "external" => {
@@ -584,7 +590,7 @@ impl Owner {
                         let effects = driver_external_effects::NativeExternalEffects::new(self.clone(), access.clone(), claim.clone(), cleanup.clone(), workers.clone(), cells.clone())?;
                         original_external_effects = Some(effects.clone());
                         if accepted.selection.executor == "external" {
-                            if view.external.as_ref().is_some_and(|task| task.admitted) {
+                            if launched {
                                 access.observation_configuration().await?;
                             } else {
                                 let current = access.live_configuration().await?;

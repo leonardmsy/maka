@@ -866,6 +866,12 @@ createInterface({ input: process.stdin }).on('line', (line) => {
         await record('ready', { thread, turn, checkpoint, text });
         return;
       }
+      if (method === 'turn/steer') {
+        if (params.threadId !== thread || params.expectedTurnId !== turn)
+          throw Error('Steering crossed job boundary');
+        await record('steered', { thread, turn });
+        return reply(id, { turnId: turn });
+      }
       if (method === 'turn/interrupt') {
         if (params.threadId !== thread || params.turnId !== turn)
           throw Error('Interrupt crossed job boundary');

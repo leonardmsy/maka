@@ -18,8 +18,11 @@
  */
 
 use super::*;
-use crate::{executor::ActiveDelivery, owner::send::PreparedAgentSend};
-use maka_agent_facts::durable::{RunSpec, UnixMillis};
+use crate::{
+    executor::{ActiveDelivery, EXTERNAL},
+    owner::send::PreparedAgentSend,
+};
+use maka_agent_facts::durable::{BackendSpec, RunSpec, UnixMillis};
 use maka_agent_state::{ContentBlob, Head, queue as durable_queue};
 
 fn same_execution(a: &RunSpec, b: &RunSpec) -> bool {
@@ -28,7 +31,7 @@ fn same_execution(a: &RunSpec, b: &RunSpec) -> bool {
         && a.permission_basis == b.permission_basis
         && a.permission_ceiling == b.permission_ceiling
         && a.approval_ceiling() == b.approval_ceiling()
-        && a.backend == b.backend
+        && same_backend(&a.backend, &b.backend)
         && a.collaboration == b.collaboration
         && a.language == b.language
         && a.tool_discovery == b.tool_discovery
@@ -38,6 +41,16 @@ fn same_execution(a: &RunSpec, b: &RunSpec) -> bool {
         && a.system_prompt == b.system_prompt
         && a.tool_selection == b.tool_selection
         && a.budget == b.budget
+}
+
+fn same_backend(a: &BackendSpec, b: &BackendSpec) -> bool {
+    match (a, b) {
+        (
+            BackendSpec::Executor { selection: a, .. },
+            BackendSpec::Executor { selection: b, .. },
+        ) if a.executor == EXTERNAL => a == b,
+        _ => a == b,
+    }
 }
 
 impl Owner {
@@ -578,8 +591,28 @@ fn apply_queue_message_edit(content: &mut maka_agent_facts::input::MessageInput,
 
 #[cfg(test)]
 mod tests {
-    use super::{apply_queue_message_edit, queue_preview_text};
-    use maka_agent_facts::input::MessageInput;
+    use super::{apply_queue_message_edit, queue_preview_text, same_backend};
+    use maka_agent_facts::{durable::BackendSpec, input::MessageInput};
+    use maka_agent_state::ContentBlob;
+    use serde_json::json;
+
+    #[test]
+    fn external_backends_match_by_selection_across_runtime_configurations() {
+        let backend = |executor: &str, model: &str, basis: &str| BackendSpec::Executor {
+            selection: serde_json::from_value(
+                json!({"executor": executor, "settings": {"runtime": "codex", "model": model}}),
+            )
+            .unwrap(),
+            descriptor: ContentBlob::json(&basis).unwrap().reference().clone(),
+        };
+        let live = backend("external", "a", "before");
+        assert!(same_backend(&live, &backend("external", "a", "after")));
+        assert!(!same_backend(&live, &backend("external", "b", "before")));
+        assert!(!same_backend(
+            &backend("service", "a", "before"),
+            &backend("service", "a", "after")
+        ));
+    }
 
     #[test]
     fn queue_preview_prefers_display_text_and_update_only_clears_on_real_change() {

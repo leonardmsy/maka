@@ -63,13 +63,7 @@ impl Owner {
             ExternalRuntime::Native(native) => native.reports_usage_limits(),
             ExternalRuntime::Acp(_) => true,
         };
-        if !supports_usage
-            || !self
-                .settings
-                .external
-                .as_ref()
-                .is_some_and(|config| config.runtime_enabled(&parsed))
-        {
+        if !supports_usage || !self.executors.external_runtimes().contains(&parsed) {
             return encode(ExternalUsageLimits::Unsupported);
         }
         let cwd = self.external_cwd().await?.or_else(|| {
@@ -109,7 +103,8 @@ impl Owner {
             source: self.data_source.clone(),
             path: vec!["external".into()],
         };
-        let state = if !self.executors.contains("external") {
+        let runtimes = self.executors.external_runtimes();
+        let state = if runtimes.is_empty() {
             ExternalAgentsState::Disabled
         } else if inspect {
             ExternalAgentsState::Enabled
@@ -140,8 +135,8 @@ impl Owner {
         };
         Ok(ExternalAgents {
             target,
-            configured: self.settings.external.is_some(),
-            runtimes: maka_agent_api::external::runtime_options(self.settings.external.as_ref()),
+            configured: runtimes.configuration().is_some(),
+            runtimes: maka_agent_api::external::runtime_options(runtimes.configuration()),
             state,
         })
     }
@@ -182,10 +177,9 @@ impl Owner {
                     Err(error)
                 } else {
                     let empty = std::collections::BTreeMap::new();
-                    let configured = self
-                        .settings
-                        .external
-                        .as_ref()
+                    let runtimes = self.executors.external_runtimes();
+                    let configured = runtimes
+                        .configuration()
                         .map_or(&empty, |configuration| &configuration.acp_agents);
                     let candidates = crate::executor::external::mark_configured(
                         outcome.candidates,
@@ -328,7 +322,9 @@ impl Drop for AbortOnDrop {
 mod tests {
     use super::*;
     use crate::executor::external::uses_relative_command_context;
+    use crate::executor::{ActiveDelivery, RestoreError};
     use crate::owner::settings_test_support::{Boundary, Script, mock_ai};
+    use maka_agent_api::executor::Selection;
     use maka_agent_api::external::{ExternalAcpTestRead, ExternalAcpTestResult};
     use maka_capabilities::call::{Identity, Issuer};
     use serde_json::json;
@@ -605,6 +601,82 @@ mod tests {
         );
         assert_process_exited(cancel_pid).await;
 
+        boundary.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn accepted_external_work_outlives_the_configuration_it_was_accepted_with() {
+        let mock = mock_ai(Arc::new(Script::default()), |_, _, _| async { None }).await;
+        let boundary = Boundary::open_with_external(mock, None).await;
+        let owner = &boundary.owner;
+        let reconfigure = |external: Value| {
+            let mut next = serde_json::to_value(&owner.settings).expect("Agent configuration");
+            next["external"] = external;
+            owner.reconfigure(&next)
+        };
+        let selection: Selection = serde_json::from_value(json!({
+            "executor": "external", "settings": {"runtime": "antigravity"}
+        }))
+        .expect("selection");
+        let enabled = json!({"runtimes": {"antigravity": true}});
+        let run = maka_agent_facts::durable::RunId::new();
+
+        assert!(owner.executors.select(selection.clone()).is_err());
+        assert!(reconfigure(enabled.clone()));
+        let accepted = owner
+            .executors
+            .select(selection.clone())
+            .expect("enabled runtime")
+            .accepted;
+        assert!(matches!(
+            owner.executors.active_delivery(&accepted, run),
+            ActiveDelivery::InterruptResume
+        ));
+
+        assert!(reconfigure(
+            json!({"runtimes": {"antigravity": false, "codex": true}})
+        ));
+        assert!(owner.executors.select(selection.clone()).is_err());
+        assert!(owner.executors.restore(&accepted).is_ok());
+        assert!(matches!(
+            owner.executors.restore_enabled(&accepted),
+            Err(RestoreError::Unavailable(_))
+        ));
+        assert!(matches!(
+            owner.executors.active_delivery(&accepted, run),
+            ActiveDelivery::Queue
+        ));
+
+        assert!(reconfigure(json!({
+            "runtimes": {"antigravity": true},
+            "commands": {"antigravity": {"executable": "/another/agy"}}
+        })));
+        let current = owner
+            .executors
+            .select(selection.clone())
+            .expect("reconfigured runtime")
+            .accepted;
+        assert!(current != accepted);
+        assert!(
+            owner
+                .executors
+                .restore_enabled(&accepted)
+                .is_ok_and(|backend| backend.accepted == accepted)
+        );
+
+        assert!(reconfigure(enabled));
+        let reverted = owner
+            .executors
+            .select(selection)
+            .expect("reverted runtime")
+            .accepted;
+        assert!(reverted == accepted);
+
+        let mut other = serde_json::to_value(&owner.settings).expect("Agent configuration");
+        other["permissions"]["requestPermissions"] = json!(false);
+        assert!(!owner.reconfigure(&other));
+        assert!(!reconfigure(json!({"runtimes": {"unknown": true}})));
+        assert!(owner.executors.restore_enabled(&accepted).is_ok());
         boundary.shutdown().await;
     }
 }

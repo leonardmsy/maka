@@ -26,6 +26,7 @@ use std::{
 };
 
 use serde::Serialize;
+use serde_json::Value;
 use uuid::Uuid;
 
 use crate::{
@@ -219,31 +220,41 @@ impl<T> Runtime<T> {
     }
 
     pub fn install(&mut self, plan: Plan) -> Vec<Activation> {
-        let changed: Vec<_> = self
-            .live
-            .iter()
-            .filter(|(origin, live)| match origin {
-                Origin::Local(id) => !plan.instances().get(id).is_some_and(|next| {
-                    live.plan
-                        .as_ref()
-                        .is_some_and(|previous| same_instance(previous, next))
-                }),
-                Origin::Remote(target) => {
-                    !remote_expected(&plan, target, &live.exports[&target.export].contract)
-                }
-            })
-            .map(|(_, live)| live.activation.clone())
-            .collect();
+        self.install_with(plan, |_, _| false)
+    }
+
+    pub fn install_with(
+        &mut self,
+        plan: Plan,
+        mut reconfigure: impl FnMut(&Activation, &Value) -> bool,
+    ) -> Vec<Activation> {
         self.desired = Arc::new(plan);
+        let desired = Arc::clone(&self.desired);
+        let mut changed = Vec::new();
+        let mut reconfigured = Vec::new();
         for (origin, live) in &mut self.live {
-            if let Origin::Local(id) = origin
-                && let Some(next) = self.desired.instances().get(id)
-                && live
-                    .plan
-                    .as_ref()
-                    .is_some_and(|previous| same_instance(previous, next))
-            {
-                live.plan = Some(next.clone());
+            let retained = match (origin, &live.plan) {
+                (Origin::Local(id), Some(previous)) => match desired.instances().get(id) {
+                    Some(next) if same_instance(previous, next) => {
+                        live.plan = Some(next.clone());
+                        true
+                    }
+                    Some(next)
+                        if live.phase == Phase::Active
+                            && previous.differs_only_in_configuration(next) =>
+                    {
+                        reconfigured.push((live.activation.clone(), next));
+                        true
+                    }
+                    _ => false,
+                },
+                (Origin::Local(_), None) => false,
+                (Origin::Remote(target), _) => {
+                    remote_expected(&desired, target, &live.exports[&target.export].contract)
+                }
+            };
+            if !retained {
+                changed.push(live.activation.clone());
             }
         }
         let mut retired = Vec::new();
@@ -252,6 +263,22 @@ impl<T> Runtime<T> {
                 self.retire(&activation)
                     .expect("activation collected from this runtime"),
             );
+        }
+        for (activation, next) in reconfigured {
+            let live = self
+                .owner_mut(&activation)
+                .expect("activation collected from this runtime");
+            if live.phase != Phase::Active {
+                continue;
+            }
+            if reconfigure(&activation, &next.configuration) {
+                live.plan = Some(next.clone());
+            } else {
+                retired.extend(
+                    self.retire(&activation)
+                        .expect("activation collected from this runtime"),
+                );
+            }
         }
         retired
     }

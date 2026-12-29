@@ -620,6 +620,47 @@ fn resource_failure_delivers_the_full_stop_set_to_adapter() {
 }
 
 #[test]
+fn reconfiguration_keeps_accepting_owners_and_retires_refusing_ones_with_dependents() {
+    let mut fixture = Fixture::new();
+    let mut runtime = Runtime::new(fixture.plan());
+    let provider = fixture.activate(&mut runtime, "p", published(1));
+    let consumer = fixture.activate(&mut runtime, "a", BTreeMap::new());
+    let configure = |fixture: &mut Fixture, name: &str, setting: u64| {
+        fixture
+            .input
+            .instances
+            .get_mut(name)
+            .unwrap()
+            .configuration
+            .values
+            .insert("setting".into(), json!(setting));
+    };
+
+    configure(&mut fixture, "p", 1);
+    let retired = runtime.install_with(fixture.plan(), |owner, next| {
+        *owner == provider && *next == json!({"setting": 1})
+    });
+    assert!(retired.is_empty());
+    assert_eq!(runtime.status(&provider).unwrap().phase, Phase::Active);
+    assert_eq!(runtime.status(&consumer).unwrap().phase, Phase::Active);
+    assert_eq!(
+        runtime.instance(&provider).unwrap().configuration,
+        json!({"setting": 1})
+    );
+
+    configure(&mut fixture, "p", 2);
+    configure(&mut fixture, "a", 2);
+    let retired = runtime.install_with(fixture.plan(), |owner, _| *owner != provider);
+    assert_eq!(retired.len(), 2);
+    assert_eq!(runtime.status(&provider).unwrap().phase, Phase::Retiring);
+    assert_eq!(runtime.status(&consumer).unwrap().phase, Phase::Retiring);
+    assert_eq!(
+        runtime.instance(&provider).unwrap().configuration,
+        json!({"setting": 1})
+    );
+}
+
+#[test]
 fn alias_changes_keep_activations_but_effective_configuration_changes_retire_dependents() {
     let mut fixture = Fixture::new();
     let mut runtime = Runtime::new(fixture.plan());

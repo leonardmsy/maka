@@ -772,6 +772,7 @@ impl DeferredHistory {
 )]
 pub(super) async fn execute(
     runtime: ExternalRuntime,
+    config: &NativeCommand,
     external: &Arc<External>,
     cwd: &str,
     request: Value,
@@ -790,6 +791,7 @@ pub(super) async fn execute(
     let work = async {
         let result = execute_observed(
             runtime,
+            config,
             external,
             cwd,
             request,
@@ -811,7 +813,7 @@ pub(super) async fn execute(
         && !observation.raw.is_cancelled()
         && !observation.retired.is_cancelled()
     {
-        external.maybe_update_antigravity(cwd);
+        external.maybe_update_antigravity(config, cwd);
     }
     result
 }
@@ -821,6 +823,7 @@ pub(super) async fn execute(
 )]
 async fn execute_observed(
     runtime: ExternalRuntime,
+    config: &NativeCommand,
     external: &External,
     cwd: &str,
     request: Value,
@@ -836,7 +839,6 @@ async fn execute_observed(
     if observation.retired.is_cancelled() {
         return fail_without_launch(&observation, owner, Error::ObservationRetired).await;
     }
-    let config = &external.commands[&runtime];
     let retained = bridge.clone();
     let running = &mut *journal;
     let result = match runtime {

@@ -36,9 +36,15 @@ pub(super) enum PrepareMode {
     ForceRefresh,
 }
 
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct Scope {
+    pub cwd: String,
+    pub revision: u64,
+}
+
 #[derive(Default)]
 pub(super) struct Catalog {
-    cwd: Option<String>,
+    scope: Option<Scope>,
     generation: u64,
     sources: BTreeMap<ExternalRuntime, Source>,
     failure: Option<Error>,
@@ -80,6 +86,10 @@ impl Source {
 }
 
 impl Catalog {
+    pub(super) fn covers(&self, scope: &Scope) -> bool {
+        self.scope.as_ref() == Some(scope)
+    }
+
     pub(super) fn is_current(&self, generation: u64) -> bool {
         generation == self.generation
     }
@@ -104,8 +114,8 @@ impl Catalog {
         }
     }
 
-    pub(super) fn is_hot(&self, cwd: &str, runtimes: &[ExternalRuntime], now: Instant) -> bool {
-        if self.cwd.as_deref() != Some(cwd) {
+    pub(super) fn is_hot(&self, scope: &Scope, runtimes: &[ExternalRuntime], now: Instant) -> bool {
+        if !self.covers(scope) {
             return false;
         }
         runtimes.iter().all(|runtime| {
@@ -130,11 +140,11 @@ impl Catalog {
 
     pub(super) fn needs_hydration(
         &self,
-        cwd: &str,
+        scope: &Scope,
         runtime: &ExternalRuntime,
         fingerprint: Option<&probe_cache::ProbeFingerprint>,
     ) -> bool {
-        if self.cwd.as_deref() != Some(cwd) {
+        if !self.covers(scope) {
             return true;
         }
         let Some(source) = self.sources.get(runtime) else {
@@ -146,12 +156,14 @@ impl Catalog {
         source.value.is_none() && source.checked.is_none() && !source.refreshing
     }
 
-    pub(super) fn prepare_cwd(&mut self, cwd: &str) {
-        if self.cwd.as_deref() != Some(cwd) {
-            self.cwd = Some(cwd.into());
-            self.generation += 1;
-            self.sources.clear();
+    pub(super) fn prepare_scope(&mut self, scope: &Scope) -> bool {
+        if self.covers(scope) {
+            return false;
         }
+        self.scope = Some(scope.clone());
+        self.generation += 1;
+        self.sources.clear();
+        true
     }
 
     pub(super) fn reconcile_fingerprint(
@@ -198,12 +210,12 @@ impl Catalog {
 
     pub(super) fn prepare(
         &mut self,
-        cwd: &str,
+        scope: &Scope,
         runtimes: impl Iterator<Item = (ExternalRuntime, Option<probe_cache::ProbeFingerprint>)>,
         mode: PrepareMode,
         now: Instant,
     ) -> (u64, Vec<(ExternalRuntime, u64)>) {
-        self.prepare_cwd(cwd);
+        self.prepare_scope(scope);
         let mut work = Vec::new();
         if mode == PrepareMode::ReadOnly {
             return (self.generation, work);
@@ -408,14 +420,14 @@ mod tests {
         let fp2 = test_fp(200);
         let t0 = Instant::now();
 
-        catalog.prepare_cwd("cwd");
+        catalog.prepare_scope(&scope());
         catalog.seed_stale(
             runtime.clone(),
             Some(fp1.clone()),
             serde_json::json!({"installation": {"kind": "available"}, "models": {"kind": "ok", "models": [{"id": "v1"}]}}),
         );
         let (generation, work1) = catalog.prepare(
-            "cwd",
+            &scope(),
             [(runtime.clone(), Some(fp1.clone()))].into_iter(),
             PrepareMode::Passive,
             t0,
@@ -424,7 +436,7 @@ mod tests {
 
         catalog.reconcile_fingerprint(&runtime, Some(&fp2));
         let (_, work2) = catalog.prepare(
-            "cwd",
+            &scope(),
             [(runtime.clone(), Some(fp2.clone()))].into_iter(),
             PrepareMode::Passive,
             t0,
@@ -461,6 +473,13 @@ mod tests {
         assert!(!refreshing);
     }
 
+    fn scope() -> Scope {
+        Scope {
+            cwd: "cwd".into(),
+            revision: 0,
+        }
+    }
+
     fn ok_catalog(id: &str) -> Value {
         serde_json::json!({"installation": {"kind": "available"}, "authentication": {"kind": "authenticated"}, "models": {"kind": "ok", "models": [{"id": id}]}})
     }
@@ -471,7 +490,7 @@ mod tests {
         mode: PrepareMode,
         now: Instant,
     ) -> (u64, Vec<(ExternalRuntime, u64)>) {
-        c.prepare("cwd", rs.iter().cloned().map(|r| (r, None)), mode, now)
+        c.prepare(&scope(), rs.iter().cloned().map(|r| (r, None)), mode, now)
     }
 
     fn probe_one(
@@ -511,13 +530,13 @@ mod tests {
 
             let t_before = t_done + ttl - sec(1);
             let t_exp = t_done + ttl;
-            assert!(c.is_hot("cwd", one, t_before));
+            assert!(c.is_hot(&scope(), one, t_before));
             assert!(
                 prep(&mut c, one, PrepareMode::Passive, t_before)
                     .1
                     .is_empty()
             );
-            assert!(!c.is_hot("cwd", one, t_exp));
+            assert!(!c.is_hot(&scope(), one, t_exp));
 
             let (g, ep2) = probe_one(&mut c, &agy, PrepareMode::ForceRefresh, t_done + sec(1));
             assert!(
@@ -533,8 +552,8 @@ mod tests {
                 Err(Error::Cancelled),
                 t_done + sec(3)
             ));
-            assert!(c.is_hot("cwd", one, t_before));
-            assert!(!c.is_hot("cwd", one, t_exp));
+            assert!(c.is_hot(&scope(), one, t_before));
+            assert!(!c.is_hot(&scope(), one, t_exp));
             let _ = probe_one(&mut c, &agy, PrepareMode::Passive, t_exp);
         }
 
@@ -543,7 +562,7 @@ mod tests {
         assert!(c.publish(g, agy.clone(), ep, None, Ok(ok_catalog("m2")), t_done));
         let both = [agy.clone(), codex.clone()];
         let t_dual = t_done + sec(60);
-        assert!(!c.is_hot("cwd", &both, t_dual));
+        assert!(!c.is_hot(&scope(), &both, t_dual));
         assert_eq!(
             prep(&mut c, &both, PrepareMode::Passive, t_dual).1,
             vec![(codex.clone(), 0)]
