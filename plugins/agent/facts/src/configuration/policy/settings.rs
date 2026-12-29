@@ -55,6 +55,84 @@ pub enum ProfileAvatar {
     Rose,
     Amber,
 }
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct BakaAppearance {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    pub avatar: BakaAvatar,
+    pub show_capsule_avatar: bool,
+}
+
+impl Default for BakaAppearance {
+    fn default() -> Self {
+        Self {
+            display_name: None,
+            avatar: BakaAvatar::default(),
+            show_capsule_avatar: true,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(
+    tag = "kind",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub enum BakaAvatar {
+    Preset {
+        shape: BakaAvatarShape,
+        color: BakaAvatarColor,
+    },
+    Custom {
+        default_asset: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        working_asset: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        waiting_asset: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error_asset: Option<String>,
+    },
+}
+
+impl Default for BakaAvatar {
+    fn default() -> Self {
+        Self::Preset {
+            shape: BakaAvatarShape::Classic,
+            color: BakaAvatarColor::Sky,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum BakaAvatarShape {
+    Classic,
+    Cloud,
+    Ghost,
+    Cat,
+    Sprout,
+    Pebble,
+    Flower,
+    Robot,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum BakaAvatarColor {
+    Sky,
+    Coral,
+    Mint,
+    Amber,
+    Grape,
+    Teal,
+    Berry,
+    Slate,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct MemoryPolicy {
@@ -144,6 +222,8 @@ impl ImageGenerationPolicy {
 pub const MAX_DICTATION_MODEL_CHARS: usize = 256;
 pub const MAX_DICTATION_LANGUAGE_CHARS: usize = 32;
 pub const MAX_DICTATION_PROMPT_CHARS: usize = 1024;
+pub const MAX_DICTATION_LOCAL_MODEL_ID_CHARS: usize = 64;
+pub const DEFAULT_LOCAL_DICTATION_MODEL_ID: &str = "whisper-base-int8";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -162,6 +242,7 @@ pub enum DictationProtocol {
 pub enum DictationAudioDestination {
     HostLoopback,
     RemoteEndpoint,
+    OnDevice,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -178,6 +259,10 @@ pub enum DictationTarget {
         protocol: DictationProtocol,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         model: Option<String>,
+    },
+    LocalNative {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model_id: Option<String>,
     },
 }
 

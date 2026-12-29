@@ -1986,6 +1986,37 @@ export type PricingMutation =
  */
 export type LanguagePreference = string;
 export type ProfileAvatar = 'blue' | 'green' | 'rose' | 'amber';
+export type BakaAvatar =
+  | {
+      kind: 'preset';
+      shape: BakaAvatarShape;
+      color: BakaAvatarColor;
+    }
+  | {
+      kind: 'custom';
+      defaultAsset: string;
+      workingAsset?: string | null;
+      waitingAsset?: string | null;
+      errorAsset?: string | null;
+    };
+export type BakaAvatarShape =
+  | 'classic'
+  | 'cloud'
+  | 'ghost'
+  | 'cat'
+  | 'sprout'
+  | 'pebble'
+  | 'flower'
+  | 'robot';
+export type BakaAvatarColor =
+  | 'sky'
+  | 'coral'
+  | 'mint'
+  | 'amber'
+  | 'grape'
+  | 'teal'
+  | 'berry'
+  | 'slate';
 /**
  * User-facing isolation preset, independent of whether approval may be requested.
  */
@@ -2005,12 +2036,17 @@ export type ImageGenerationPolicy =
       connectionId: string;
       modelId: string;
     };
-export type DictationTarget = {
-  kind: 'connection';
-  connectionId: string;
-  protocol: DictationProtocol;
-  model?: string | null;
-};
+export type DictationTarget =
+  | {
+      kind: 'connection';
+      connectionId: string;
+      protocol: DictationProtocol;
+      model?: string | null;
+    }
+  | {
+      kind: 'local_native';
+      modelId?: string | null;
+    };
 export type DictationProtocol =
   | 'deepseek_tools_asr'
   | 'openai_audio_transcriptions'
@@ -2077,6 +2113,10 @@ export type SettingsPreferencesMutation =
       kind: 'personalization';
       displayName: string;
       avatar?: ProfileAvatar | null;
+    }
+  | {
+      kind: 'baka_appearance';
+      bakaAppearance: BakaAppearance;
     }
   | {
       kind: 'memory';
@@ -2863,6 +2903,16 @@ export type AgentSessionListScope =
   | {
       kind: 'grouped';
     };
+export type AgentHomeRoomRef =
+  | {
+      kind: 'local';
+      roomSessionId: string;
+    }
+  | {
+      kind: 'joined';
+      membershipId: string;
+    };
+export type AgentWorkMode = 'delegated' | 'direct';
 export type SpaceId = string;
 export type PackageRef2 = string;
 export type AuthorityPlacement =
@@ -3981,7 +4031,7 @@ export type AgentMetadataResult =
       kind: 'rejected';
       reason: AgentRejection;
     };
-export type AgentSessionAction = 'archive' | 'restore' | 'remove';
+export type AgentSessionAction = 'archive' | 'restore' | 'remove' | 'remove_keep_members';
 export type AgentSessionChanged =
   | {
       kind: 'changed';
@@ -5044,6 +5094,9 @@ export type MessageOrigin =
       kind: 'baka_worker';
       sessionId: string;
       runId?: RunId | null;
+    }
+  | {
+      kind: 'work_facts_delta';
     }
   | {
       kind: 'discovery_report';
@@ -7660,6 +7713,7 @@ export interface SettingsAssistantPreferences {
   revision: number;
   displayName: string;
   avatar?: ProfileAvatar | null;
+  bakaAppearance: BakaAppearance;
   workspaceInstructions: boolean;
   memory: MemoryPolicy;
   defaultSandboxMode: Mode;
@@ -7688,6 +7742,11 @@ export interface MessagePredictionSettings {
    * Optional native model used for predictions in external executor sessions.
    */
   fallbackModel?: ModelSelection | null;
+}
+export interface BakaAppearance {
+  displayName?: string | null;
+  avatar: BakaAvatar;
+  showCapsuleAvatar: boolean;
 }
 export interface MemoryPolicy {
   enabled: boolean;
@@ -8415,12 +8474,15 @@ export interface AgentList {
   titleQuery?: string;
 }
 export interface AgentCreate {
+  homeRoom?: AgentHomeRoomRef | null;
+  guestAgent?: boolean;
   hostCapabilities?: HostCapabilities;
   /**
    * Immutable memory privacy boundary; descendants inherit it.
    */
   incognito?: boolean;
   kind?: AgentSessionKind;
+  bakaWorkMode?: AgentWorkMode | null;
   layout?: RoomLayout | null;
   /**
    * Apply a file-driven Agent Role by slug at creation.
@@ -8576,6 +8638,8 @@ export interface AgentScheduledSummary {
   title: string;
   sessionId: string;
   sessionTitle?: string | null;
+  homeRoomTitle?: string | null;
+  homeRoomSessionId?: string | null;
   workspacePath: string;
   schedule: AgentScheduleSummary;
   timezone: string;
@@ -8708,6 +8772,9 @@ export interface RecallFact {
   updatedAt: number;
 }
 export interface AgentSession {
+  homeRoom?: AgentHomeRoomRef | null;
+  homeRoomTitle?: string | null;
+  homeRoomSessionId?: string | null;
   hostCapabilities?: HostCapabilities;
   hostCapabilityCeiling?: HostCapabilities | null;
   incognito?: boolean;
@@ -8982,6 +9049,7 @@ export interface AgentDirectory {
 }
 export interface AgentMetadata {
   hostCapabilities?: HostCapabilities | null;
+  moveToConversations?: boolean;
   /**
    * Omission preserves the conversation's position in the catalog.
    */
@@ -9007,6 +9075,7 @@ export interface AgentSelectBackend {
   backend: AgentBackendPreference;
 }
 export interface AgentChangeSession {
+  confirmedMemberIds?: string[];
   sessionId: string;
   expectedRevision: number;
   action: AgentSessionAction;

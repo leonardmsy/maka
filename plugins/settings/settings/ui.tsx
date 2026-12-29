@@ -364,7 +364,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
       modelShares.refresh();
     },
   };
-  const configurationWorkspace = createConfigurationWorkspace(operations);
+  const configurationWorkspace = createConfigurationWorkspace(host, operations);
   const roles = createRoleSettings(host, operations, configurationWorkspace, restored?.roles);
   const skills = createSkillSettings(host, operations, configurationWorkspace);
   const mcp = createMcpSettings(host, operations, configurationWorkspace);
@@ -434,8 +434,6 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
       ['manageMcpServer', 'setProjectMcpDecision'].includes(original.method)
     )
       mcp.recovered();
-    else if (original.endpoint === 'agent' && original.method === 'selectWorkspace')
-      configurationWorkspace.recovered(value);
     else if (original.endpoint === 'management') {
       if (original.method === 'configureBatch') refreshRecoveredDeployment();
       else {
@@ -452,7 +450,14 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
       }
     } else if (original.method === 'updateNetwork') network.reset();
     else if (original.method === 'storageCleanup') storage.reload();
-    else {
+    else if (
+      original.endpoint === 'settings' &&
+      (original.method === 'voiceAssetInstall' || original.method === 'voiceAssetRemove')
+    ) {
+      if (localDictation() && dictationPreferences.status() !== null) {
+        await dictationPreferences.refresh({ force: true }).catch(() => {});
+      }
+    } else {
       connections.reset();
       await imageGeneration.load();
       if (localDictation() && dictationPreferences.status() !== null) {
@@ -717,6 +722,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
             () => (
               <DictationSettings
                 draft={draft}
+                operations={operations}
                 managedLifecycle
                 addConnection={() => {
                   openNewConnection.set(true);

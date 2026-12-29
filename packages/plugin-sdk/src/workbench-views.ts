@@ -21,6 +21,7 @@ import type {
   AgentSession,
   AgentSessionKind,
   AgentWorkspaceSelection,
+  HistoryRowAddress,
   InstanceId,
   ModelSelection,
   QuoteRef,
@@ -45,15 +46,35 @@ export interface RoomDirectory {
     recent: readonly AgentSession[];
     mounted: Iterable<AgentSession>;
   }>;
-  observeSession(rootId: string, sessionId: string): Promise<AgentSession>;
+  sessionMetadata(
+    rootId: string,
+    sessionIds: string[],
+  ): Promise<
+    {
+      id: string;
+      kind: 'agent' | 'room';
+      title: string;
+      workspacePath?: string | null;
+      parentSessionId?: string | null;
+      ancestorIds: string[];
+      archived: boolean;
+    }[]
+  >;
   openAgent(rootId: string, sessionId: string): Promise<boolean>;
   bakaSessionId?(rootId: string): string | null;
   openBaka?(rootId: string): Promise<string | null>;
 }
 
+export interface RecallAnchor {
+  messageId: string;
+  position: HistoryRowAddress;
+  through: number;
+}
+
 /** Routing and presentation operations owned by the selected workbench root. */
 export interface ConversationShell {
   roomDirectory?: RoomDirectory;
+  takeRecallAnchor?(sessionId: string): RecallAnchor | undefined;
   sessionId(): string | null;
   visible(): boolean;
   /** Pane visibility when the workbench can cover it without leaving the route. */
@@ -72,6 +93,7 @@ export interface ConversationShell {
   dismissRoute(): boolean;
   /** Opens a conversation in another pane beside this one, where the shell has them. */
   openBeside?(sessionId: string): void;
+  openInMain?(sessionId: string): void;
   /** The conversations open in panes beside this one, left to right. */
   besideSessionIds?(): readonly string[];
   /** Present on a pane the shell opened beside another: closes that pane. */
@@ -125,6 +147,7 @@ export interface ConversationSessionHandle {
   revealConversation?(): void;
   searchConversations?(): void;
   leave(current?: () => boolean): Promise<boolean>;
+  newDiscovery?(): boolean;
   activeBakaSessionId?(): string | null;
   /** Finds or creates the Baka conversation and returns its id. */
   openBaka(): Promise<string>;
@@ -136,6 +159,8 @@ export interface ConversationSessionHandle {
   automationsOpen?(): boolean;
   /** Opens a pending conversation draft for workspace inside this Root's surface. */
   openDraft?(workspace: AgentWorkspaceSelection, label?: string): Promise<void>;
+  /** Starts a generic new conversation using this Root's default workspace rules. */
+  newConversation?(options?: { fromDraft?: boolean }): Promise<void>;
   /** True while a pending conversation draft is open inside this Root's surface. */
   draftOpen?(): boolean;
   /** Sidebar controls for the global top chrome bar. */
@@ -393,9 +418,6 @@ export interface ConversationPreviewHandle {
 
 export interface ConversationNavigationInput<Element = unknown> {
   readonly shell: ConversationShell;
-  openRooms?: (() => void) | undefined;
-  /** The Conversations/Rooms switch, drawn where the Rooms sidebar draws it. */
-  modeSwitch?: (() => Element) | undefined;
   /** Multi-computer fleet source owned by the workbench shell. */
   fleet?: unknown;
   /** Present while the navigation floats on hover over a collapsed sidebar: docks the sidebar. */
@@ -450,16 +472,37 @@ export const conversationPreviewView = defineUiViewContract<ConversationPreviewI
   'maka.conversations.preview',
 );
 
-export interface RoomWorkspaceHandle {
+export interface RoomNavigationLayout {
+  contentHeight?: () => number | undefined;
+  contentStyle?: () => Record<string, unknown> | undefined;
+  scrollbarInset?: () => { left?: number; right?: number } | undefined;
+  listMarginEnd?: number;
+}
+
+export interface RoomWorkspaceHandle<Element = unknown> {
+  navigation(layout?: RoomNavigationLayout): Element;
+  navigationExpanded?(): boolean;
+  navigationContentHeight?(): number;
+  sides(): readonly { render(): Element }[];
+  closeSide(): void;
+  preferredSide(): number;
+  previewShown(): boolean;
+  previewFullscreen(): boolean;
+  togglePreviewFullscreen(): void;
+  previewDialog(): boolean;
+  closePreview(): void;
+  preview(docked: () => boolean): Element;
   title(): string;
   overlays?(): unknown;
   open(sessionId: string): Promise<boolean>;
+  /** Evict a hidden room from the hot pool before a split pane mounts it. */
+  evictRoom?(sessionId: string): void;
   flush(): Promise<void>;
   leave?(current?: () => boolean): Promise<boolean>;
   /** Sidebar controls for the global top chrome bar. */
   sidebar?: SidebarControl;
-  /** Agent conversation currently inspected beside the room, if any. */
-  agentPane?(): {
+  openBeside?(id: string, anchor?: RecallAnchor): void;
+  sidePane?(): {
     sessionId(): string | null;
     handle(): Pick<ConversationSessionHandle, 'flushDraft' | 'refreshSession'> | null;
     close(expectedSessionId: string): Promise<boolean>;
@@ -475,13 +518,16 @@ export interface RoomWorkspaceInput<Element = unknown> {
   visible(): boolean;
   blocked(): boolean;
   sidebarExpanded(): boolean;
+  sidebarHover?(entered: boolean, unmounted?: boolean): void;
   setSidebarExpanded(expanded: boolean): void;
   sidebarWidth(): number;
-  setSidebarWidth(width: number): void;
   openSession(sessionId: string): void;
   openSettings(model?: ModelSelection, page?: string): void;
-  modeSwitch(): Element;
-  attach(handle: RoomWorkspaceHandle): void;
+  openRoom(id: string): void;
+  openRoomBeside?(id: string): void;
+  /** Room ids currently hosted in split panes on this root, excluded from the main hot pool. */
+  besideRoomIds?(): readonly string[];
+  attach(handle: RoomWorkspaceHandle<Element>): void;
   flushSessionDraft?(sessionId: string): Promise<boolean>;
   sessionRemoved?(sessionId: string): Promise<boolean>;
   sessionChanged?(sessionId: string): Promise<void>;
@@ -518,6 +564,8 @@ export interface SettingsViewInput {
   openSession?(sessionId: string): Promise<boolean>;
   /** True when the host renders its own top bar above Settings, so inline title bars are omitted. */
   topChrome?(): boolean;
+  /** Host-owned computer selector for the settings navigation. */
+  computerSwitcher?(): unknown;
   /** False when configuring a remote/WSL computer rather than the local desktop host. */
   isLocalTarget?(): boolean;
   /** Register Settings leave/busy guards so the host can confirm unsaved edits before switching computers. */

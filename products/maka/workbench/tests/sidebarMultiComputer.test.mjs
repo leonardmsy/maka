@@ -29,6 +29,7 @@ import {
   hasAnyBakaUnread,
   isAnyBakaSelected,
   mergeMultiComputerSidebar,
+  projectComputerPlacement,
   projectHeaderComputer,
   remoteRowKey,
   resolveMultiComputerTargetRoot,
@@ -44,6 +45,13 @@ import {
   sessionMentionGroups,
   stripSessionReference,
 } from '../../../../plugins/agent/composer/ui/composerCompletionSyntax.ts';
+
+test('remote rows keep opaque root and session ids distinct', () => {
+  assert.notEqual(
+    remoteRowKey({ rootId: 'box:a', sessionId: 'b' }),
+    remoteRowKey({ rootId: 'box', sessionId: 'a:b' }),
+  );
+});
 
 const localRoot = {
   rootId: 'root-local',
@@ -146,6 +154,14 @@ test('local computer stays unmarked while non-local computers show their tag', (
     { kind: 'computer', name: 'Mac Studio', rootKind: 'remote', offline: true },
     { kind: 'text', text: 'maka' },
   ]);
+});
+
+test('only an online computer named like its project folds into the title', () => {
+  const computer = { rootId: 'studio', name: 'Mac Studio', rootKind: 'remote', offline: false };
+  assert.equal(projectComputerPlacement('  macSTUDIO ', computer), 'inline');
+  assert.equal(projectComputerPlacement('river-exhibition', computer), 'subtitle');
+  assert.equal(projectComputerPlacement('Mac Studio', { ...computer, offline: true }), 'subtitle');
+  assert.equal(projectComputerPlacement('Mac Studio', null), 'none');
 });
 
 test('single-computer non-local project lifts computer label to header and omits it from child rows', () => {
@@ -1235,7 +1251,6 @@ test('resolveNewConversationRoute keeps top button and Cmd+N consistent across s
     }),
     { kind: 'surface' },
   );
-  // Multi-computer with no filter opens the unified computer + workspace picker.
   assert.deepEqual(
     resolveNewConversationRoute({
       computerFilter: null,
@@ -1243,9 +1258,26 @@ test('resolveNewConversationRoute keeps top button and Cmd+N consistent across s
       localRootId: localRoot.rootId,
       roots: [localRoot, connectedRemote],
     }),
-    { kind: 'multi' },
+    { kind: 'surface' },
   );
-  // Computer filter targeting a remote root routes to that root.
+  assert.deepEqual(
+    resolveNewConversationRoute({
+      computerFilter: null,
+      activeRootId: connectedRemote.rootId,
+      localRootId: localRoot.rootId,
+      roots: [localRoot, connectedRemote],
+    }),
+    { kind: 'on-root', rootId: connectedRemote.rootId },
+  );
+  assert.deepEqual(
+    resolveNewConversationRoute({
+      computerFilter: null,
+      activeRootId: 'root-offline',
+      localRootId: localRoot.rootId,
+      roots: [localRoot, { rootId: 'root-offline', connected: false, endpoints: ['agent'] }],
+    }),
+    { kind: 'on-root', rootId: localRoot.rootId },
+  );
   assert.deepEqual(
     resolveNewConversationRoute({
       computerFilter: connectedRemote.rootId,
@@ -1255,8 +1287,15 @@ test('resolveNewConversationRoute keeps top button and Cmd+N consistent across s
     }),
     { kind: 'on-root', rootId: connectedRemote.rootId },
   );
-  // Computer filter back to local while currently viewing a remote root also routes to local
-  // (preventing Cmd+N from drifting onto the remote surface).
+  assert.deepEqual(
+    resolveNewConversationRoute({
+      computerFilter: connectedRemote.rootId,
+      activeRootId: connectedRemote.rootId,
+      localRootId: localRoot.rootId,
+      roots: [localRoot, connectedRemote],
+    }),
+    { kind: 'on-root', rootId: connectedRemote.rootId },
+  );
   assert.deepEqual(
     resolveNewConversationRoute({
       computerFilter: localRoot.rootId,
@@ -1266,7 +1305,15 @@ test('resolveNewConversationRoute keeps top button and Cmd+N consistent across s
     }),
     { kind: 'on-root', rootId: localRoot.rootId },
   );
-  // Web always opens the multi-target workspace picker.
+  assert.deepEqual(
+    resolveNewConversationRoute({
+      computerFilter: localRoot.rootId,
+      activeRootId: localRoot.rootId,
+      localRootId: localRoot.rootId,
+      roots: [localRoot, connectedRemote],
+    }),
+    { kind: 'surface' },
+  );
   assert.deepEqual(
     resolveNewConversationRoute({
       computerFilter: null,
@@ -1275,6 +1322,16 @@ test('resolveNewConversationRoute keeps top button and Cmd+N consistent across s
       roots: [connectedRemote],
       isWeb: true,
     }),
-    { kind: 'multi' },
+    { kind: 'on-root', rootId: connectedRemote.rootId },
+  );
+  assert.equal(
+    resolveNewConversationRoute({
+      computerFilter: null,
+      activeRootId: null,
+      localRootId: null,
+      roots: [],
+      isWeb: true,
+    }),
+    null,
   );
 });

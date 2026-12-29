@@ -342,7 +342,11 @@ async fn mutate(services: &NativeServices, method: &str, payload: Value) -> Valu
     returned_result(&reply).expect("ok result")
 }
 
-async fn query(services: &NativeServices, method: &str, payload: Value) -> Value {
+pub(in crate::owner) async fn query(
+    services: &NativeServices,
+    method: &str,
+    payload: Value,
+) -> Value {
     let req = services
         .request(
             Identity::Remote {
@@ -357,7 +361,11 @@ async fn query(services: &NativeServices, method: &str, payload: Value) -> Value
         .expect("reply")
 }
 
-async fn wait_run(services: &NativeServices, session_id: &str, message_id: &str) {
+pub(in crate::owner) async fn wait_run(
+    services: &NativeServices,
+    session_id: &str,
+    message_id: &str,
+) {
     let target = json!({"kind": "message", "messageId": message_id});
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     let run_id = loop {
@@ -402,7 +410,7 @@ async fn wait_run(services: &NativeServices, session_id: &str, message_id: &str)
     }
 }
 
-async fn setup_connection(
+pub(in crate::owner) async fn setup_connection(
     dir: &std::path::Path,
     base_url: &str,
     context_window: u64,
@@ -702,6 +710,7 @@ async fn project_base_plan_matches_production_snapshot_scan() {
         mcp_revision: None,
         compaction_prompt: None,
         memory_projection: None,
+        work_facts_delta: None,
         memory_admission: Default::default(),
         automatic_memory_epoch: None,
         system_prompt: dummy_ref.clone(),
@@ -873,6 +882,7 @@ async fn project_base_plan_matches_production_snapshot_scan() {
         native: None,
         summary_origin: None,
         memory_projection: None,
+        work_facts_delta: None,
     })
     .unwrap();
     store
@@ -2853,9 +2863,22 @@ async fn prompt_handoffs_retains_over_64_sessions_and_sweeps_evicted_handles() {
         .unwrap();
 }
 
-/// Copies a Codex chat into Maka, sends one more message there and returns the request that
-/// the provider gets for it.
-async fn continue_codex_chat(rows: &[Value], provider: &str, protocol: &str) -> Value {
+/// Copies a chat of another app into Maka, sends one more message there and returns the
+/// request that the provider gets for it.
+async fn continue_imported_chat(
+    app: &str,
+    rows: &[Value],
+    provider: &str,
+    protocol: &str,
+) -> Value {
+    let (root, file, chat_id) = match app {
+        "codex" => (
+            ".codex",
+            "sessions/rollout-chat.jsonl",
+            &rows[0]["payload"]["id"],
+        ),
+        _ => (".claude", "projects/demo/chat.jsonl", &rows[0]["sessionId"]),
+    };
     let sent = Arc::new(StdMutex::new(Vec::<Value>::new()));
     let requests = sent.clone();
     let mock = MockAiBuilder::new()
@@ -2872,11 +2895,11 @@ async fn continue_codex_chat(rows: &[Value], provider: &str, protocol: &str) -> 
         .unwrap();
     let dir = tempfile::tempdir().unwrap();
     let ws_path = dir.path().join("ws");
-    let source = dir.path().join("sources/.codex");
+    let source = dir.path().join("sources").join(root);
     std::fs::create_dir_all(&ws_path).unwrap();
-    std::fs::create_dir_all(source.join("sessions")).unwrap();
+    std::fs::create_dir_all(source.join(file).parent().unwrap()).unwrap();
     let chat: String = rows.iter().map(|row| format!("{row}\n")).collect();
-    std::fs::write(source.join("sessions/rollout-chat.jsonl"), chat).unwrap();
+    std::fs::write(source.join(file), chat).unwrap();
     let conn_ids = setup_protocol_connections(
         dir.path(),
         &mock.base_url(),
@@ -2900,8 +2923,8 @@ async fn continue_codex_chat(rows: &[Value], provider: &str, protocol: &str) -> 
             "kind": "save_source",
             "revision": 0,
             "id": null,
-            "name": "Codex",
-            "location": {"kind": "codex", "path": source.to_string_lossy()}
+            "name": app,
+            "location": {"kind": app, "path": source.to_string_lossy()}
         }),
     )
     .await;
@@ -2911,7 +2934,7 @@ async fn continue_codex_chat(rows: &[Value], provider: &str, protocol: &str) -> 
         json!({
             "kind": "preview",
             "source": {"id": saved["sources"][0]["id"], "revision": saved["revision"]},
-            "entry": {"sessionId": rows[0]["payload"]["id"], "path": "sessions/rollout-chat.jsonl"},
+            "entry": {"sessionId": chat_id, "path": file},
             "digest": null,
             "after": 0
         }),
@@ -2956,9 +2979,116 @@ async fn continue_codex_chat(rows: &[Value], provider: &str, protocol: &str) -> 
 }
 
 #[tokio::test]
+async fn imported_claude_thinking_is_sent_without_its_signature() {
+    let mut parent = Value::Null;
+    let chat: Vec<Value> = [
+        ("user", json!({"type": "text", "text": "Plan the cache"})),
+        (
+            "assistant",
+            json!({"type": "thinking", "thinking": "I should ask.", "signature": "SIGNED"}),
+        ),
+        (
+            "assistant",
+            json!({"type": "server_tool_use", "id": "srvtoolu_1", "name": "advisor", "input": {}}),
+        ),
+        (
+            "assistant",
+            json!({
+                "type": "advisor_tool_result",
+                "tool_use_id": "srvtoolu_1",
+                "content": {"type": "advisor_result", "text": "Measure first."}
+            }),
+        ),
+        (
+            "assistant",
+            json!({"type": "redacted_thinking", "data": "SIGNED"}),
+        ),
+        (
+            "assistant",
+            json!({"type": "text", "text": "I will measure first."}),
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(index, (role, block))| {
+        let id = format!("row-{index}");
+        let row = json!({
+            "type": role, "uuid": id, "parentUuid": parent, "sessionId": "chat", "cwd": "/work",
+            "timestamp": format!("2026-12-27T00:00:{index:02}.000Z"),
+            "message": {"id": id, "role": role, "content": [block]},
+        });
+        parent = json!(id);
+        row
+    })
+    .collect();
+
+    let body = continue_imported_chat(
+        "claude_code",
+        &chat,
+        "anthropic-compatible",
+        "anthropic-messages",
+    )
+    .await;
+    let blocks: Vec<&str> = body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|message| message["content"].as_array().into_iter().flatten())
+        .map(|block| block["type"].as_str().unwrap())
+        .collect();
+    assert_eq!(blocks[..4], ["text", "tool_use", "tool_result", "text"]);
+    assert!(!blocks.iter().any(|kind| kind.contains("thinking")));
+    assert!(!body.to_string().contains("SIGNED"));
+
+    let body = continue_imported_chat(
+        "claude_code",
+        &chat,
+        "openai-compatible",
+        "openai-chat-completions",
+    )
+    .await
+    .to_string();
+    assert!(body.contains("I should ask.") && !body.contains("SIGNED"));
+}
+
+#[tokio::test]
+async fn imported_media_continues_with_file_references_and_keeps_opaque_blocks_off_wire() {
+    let item = |payload: Value| json!({"type":"response_item","payload":payload});
+    let request = continue_imported_chat(
+        "codex",
+        &[
+            json!({"type":"session_meta","payload":{"id":"chat","cwd":"/work"}}),
+            item(json!({"type":"message","role":"user","content":[{"type":"input_text","text":"Read it"}]})),
+            item(json!({"type":"function_call","call_id":"read","name":"read_file","arguments":"{}"})),
+            item(json!({"type":"function_call_output","call_id":"read","output":[
+                {"type":"input_text","text":"file result"},
+                {"type":"encrypted_content","encrypted_content":"opaque-evidence"},
+                {"type":"document","source":{"type":"base64","media_type":"application/pdf","data":"YWFh".repeat(16384)}}
+            ]})),
+        ],
+        "openai-responses-compatible",
+        "openai-responses",
+    )
+    .await;
+    let output = request["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["type"] == "function_call_output" && item["call_id"] == "read")
+        .unwrap()["output"]
+        .to_string();
+    assert!(
+        output.contains("file result") && output.contains("maka://runtime/attachments/"),
+        "{output}"
+    );
+    assert!(!output.contains("opaque-evidence") && !output.contains("YWFhYWFh"));
+}
+
+#[tokio::test]
 async fn imported_custom_calls_are_sent_as_custom_calls() {
     let item = |payload: Value| json!({"type": "response_item", "payload": payload});
-    let request = continue_codex_chat(
+    let request = continue_imported_chat(
+        "codex",
         &[
             json!({"type": "session_meta", "payload": {"id": "chat", "cwd": "/work"}}),
             item(json!({
@@ -3014,7 +3144,8 @@ async fn imported_custom_calls_are_sent_as_custom_calls() {
 #[tokio::test]
 async fn imported_codex_follow_up_tool_outputs_replay_without_duplicate_call_ids() {
     let item = |payload: Value| json!({"type": "response_item", "payload": payload});
-    let request = continue_codex_chat(
+    let request = continue_imported_chat(
+        "codex",
         &[
             json!({"type": "session_meta", "payload": {"id": "chat", "cwd": "/work"}}),
             item(json!({
@@ -3419,24 +3550,23 @@ async fn responses_ephemeral_effort_tail_preserves_prompt_prefix_wire_handoff_an
         namespace: maka_plugin_core::composition::InstanceId(vec![Uuid::new_v4()]),
     };
 
-    // Turn 1: seed StepPromptPrefix BEFORE appending ephemeral open-choices and effort directive.
     let mut b1 = preparation::PromptBuilder::new(io.clone(), resources.clone(), &cancel)
         .await
         .unwrap();
     b1.append(maka_model::prompt::Message::user("quick ping"))
         .await
         .unwrap();
+    b1.append(maka_model::prompt::Message::user(
+        "<open_choices>\n[{}]\n</open_choices>",
+    ))
+    .await
+    .unwrap();
     let prefix_state = b1
         .snapshot_prefix()
         .await
         .unwrap()
         .expect("prompt prefix snapshot");
 
-    b1.append(maka_model::prompt::Message::user(
-        "[Open user action cards]\n- id=D1",
-    ))
-    .await
-    .unwrap();
     let low_directive = maka_model::reasoning::ephemeral_effort_directive(
         &provider.kind,
         &options,
@@ -3455,14 +3585,14 @@ async fn responses_ephemeral_effort_tail_preserves_prompt_prefix_wire_handoff_an
     .unwrap();
     let snap1 = snap1.expect("shared snapshot");
     let wire1 = snap1
-        .prepare_chat_wire_with_ephemeral_tail(&mut p1, &settings, &[], None, 2, &cancel)
+        .prepare_chat_wire_with_ephemeral_tail(&mut p1, &settings, &[], None, 1, &cancel)
         .await
         .unwrap()
         .expect("turn 1 reusable wire");
     assert_eq!(
         wire1.messages(),
-        2,
-        "only system + canonical user message belong in reusable wire prefix"
+        3,
+        "system, original user input and durable choice cards belong in the wire prefix"
     );
     let frozen1 = FrozenWire::capture(&p1.model()).expect("capture turn 1 FrozenWire");
     frozen1
@@ -3529,8 +3659,8 @@ async fn responses_ephemeral_effort_tail_preserves_prompt_prefix_wire_handoff_an
         .await
         .unwrap()
         .expect("turn 2 reusable wire");
-    assert_eq!(wire2.reused_messages(), 2);
-    assert_eq!(wire2.messages(), 4);
+    assert_eq!(wire2.reused_messages(), 3);
+    assert_eq!(wire2.messages(), 5);
     let frozen2 = FrozenWire::capture(&p2.model()).expect("capture turn 2 FrozenWire");
     frozen2
         .validate(&p2.model())
@@ -3558,16 +3688,23 @@ async fn responses_ephemeral_effort_tail_preserves_prompt_prefix_wire_handoff_an
             items.push(serde_json::from_slice(&buf).expect("valid Responses wire item"));
         }
     }
-    assert_eq!(items.len(), 5);
+    assert_eq!(items.len(), 6);
+    assert!(items[2].to_string().contains("<open_choices>"));
+    assert_eq!(
+        items
+            .iter()
+            .filter(|item| item.to_string().contains("<open_choices>"))
+            .count(),
+        1
+    );
     assert!(
-        !items[..4].iter().any(|item| {
+        !items[..5].iter().any(|item| {
             item.get("type").and_then(Value::as_str) == Some("configuration_update")
-                || item.to_string().contains("[Open user action cards]")
         }),
-        "turn 1 ephemeral tail must not leak into turn 2 prefix: {items:?}"
+        "turn 1 effort must not leak into turn 2 prefix: {items:?}"
     );
     assert_eq!(
-        items[4],
+        items[5],
         json!({ "type": "configuration_update", "reasoning": { "effort": "medium" } })
     );
 

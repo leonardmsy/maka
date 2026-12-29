@@ -36,9 +36,12 @@ use std::collections::HashMap;
 use std::sync::{OnceLock, RwLock, Weak};
 
 pub(super) const SEND_USER: &str = "SendUser";
+pub(super) const GROUP_WORK: &str = "GroupWork";
 pub(super) const DISMISS_CHOICE: &str = "DismissChoice";
 /// Ends the Turn and waits for events; it has no duration.
 pub(super) const SLEEP: &str = "sleep";
+const SLEEP_RECEIPT: &str = "Turn ended. You will be woken by a user message, a background task result or a scheduled event.";
+pub(super) const TOOLS: [&str; 4] = [SEND_USER, DISMISS_CHOICE, GROUP_WORK, SLEEP];
 pub(super) const COORDINATION_TOOLS: &[&str] = &[
     "ScheduledTask",
     "DiscoveryMemory",
@@ -223,9 +226,9 @@ pub(super) fn is_proactive_message_origin(
     )
 }
 
-pub(super) enum Appended {
-    Recorded(u64),
-    Duplicate(u64),
+enum Appended {
+    Recorded(Call),
+    Duplicate(Call),
 }
 
 struct AppendBakaOutbox {
@@ -304,7 +307,7 @@ impl maka_event_log::writeback::Statement for AppendBakaOutbox {
         {
             if call.message_id == self.message_id && call.fingerprint == self.fingerprint {
                 return Ok(Prepared {
-                    value: (Appended::Duplicate(call.count), None),
+                    value: (Appended::Duplicate(call), None),
                     changed: false,
                     notification: Notification::NONE,
                 });
@@ -317,11 +320,17 @@ impl maka_event_log::writeback::Statement for AppendBakaOutbox {
         let (revision, head) = self.read_optional::<Head>(db, &head_key(&self.session))?;
         let mut head = head.unwrap_or_default();
         let through = head.through;
-        let count = self.messages.len() as u64;
-        head.through += count;
+        let call = Call {
+            message_id: self.message_id.clone(),
+            fingerprint: self.fingerprint.clone(),
+            first: through + 1,
+            count: self.messages.len() as u64,
+            proactive: self.proactive,
+        };
+        head.through += call.count;
 
         let has_choices = self.messages.iter().any(|m| m.choices.is_some());
-        let mut open_state = if has_choices {
+        let mut open_state = if has_choices || through == 0 {
             Some(read_open_choices_in_tx(
                 &self.storage,
                 db,
@@ -346,17 +355,14 @@ impl maka_event_log::writeback::Statement for AppendBakaOutbox {
             Mutation {
                 key: call_key(&self.session, &self.message_id),
                 expected_revision: None,
-                data: Data::Present(serde_json::to_value(&Call {
-                    message_id: self.message_id.clone(),
-                    fingerprint: self.fingerprint.clone(),
-                    first: through + 1,
-                    count,
-                    proactive: self.proactive,
-                })?),
+                data: Data::Present(serde_json::to_value(&call)?),
             },
         ];
         for (index, item) in self.messages.iter().enumerate() {
-            let sequence = through + index as u64 + 1;
+            if let Some(handoff) = &item.handoff {
+                self.check_handoff(db, handoff)?;
+            }
+            let sequence = call.first + index as u64;
             let prompt = item.choices.clone().map(|c| c.into_prompt(sequence));
             if let (Some(open_prompt), Some((_, open_index))) =
                 (prompt.as_ref(), open_state.as_mut())
@@ -385,9 +391,9 @@ impl maka_event_log::writeback::Statement for AppendBakaOutbox {
                     text: item.text.clone(),
                     attachments: item.attachments.clone(),
                     choices: prompt,
+                    handoff: item.handoff.clone(),
                     at: self.at,
                     turn_id: Some(self.turn.clone()),
-                    worker_session_id: item.worker_session_id.clone(),
                     reply_to_message_id: item.reply_to_message_id.clone(),
                 })?),
             });
@@ -418,7 +424,7 @@ impl maka_event_log::writeback::Statement for AppendBakaOutbox {
         notification = notification.combine(outbox.notification);
 
         Ok(Prepared {
-            value: (Appended::Recorded(count), Some(self.changed.clone())),
+            value: (Appended::Recorded(call), Some(self.changed.clone())),
             changed,
             notification,
         })
@@ -501,14 +507,12 @@ fn message_key(session: &str, sequence: u64) -> String {
 mod choices;
 mod publication;
 mod wake;
+mod work;
 
-#[cfg(test)]
-pub(in crate::owner) use choices::OPEN_CHOICES_TRANSIENT_PREFIX;
 pub(in crate::owner) use choices::{
     BakaChoiceImSelection, combine_baka_message_text_and_choices,
-    format_baka_choice_im_already_resolved, format_baka_choice_im_invalid,
-    format_open_choices_transient_note, parse_baka_choice_im_command,
-    parse_baka_choice_im_selection,
+    format_baka_choice_im_already_resolved, format_baka_choice_im_invalid, format_open_choices,
+    parse_baka_choice_im_command, parse_baka_choice_im_selection,
 };
 
 #[derive(Clone)]
@@ -687,9 +691,22 @@ impl Baka {
                 definition: ToolDefinition {
                     provider: None,
                     name: SEND_USER.into(),
-                    description: "Send messages to your user at any point in a Turn (to reply right away, share progress, or deliver results). The user sees only messages you send with SendUser or the final reply passed to sleep; ordinary replies stay internal. Each message may include markdown text, optional attachments (attachment:<id> or maka://session/<worker>/attachments/<id> for images, audio, video, or files), an optional non-blocking inline choice card (choices: 1..8 single/multi options; multiple cards may coexist across messages with unique open ids), workerSessionId (ALWAYS set this to the worker's session ID whenever a message reports a specific background worker's result—and emit separate messages items when reporting multiple workers in the same Turn—while omitting it for ordinary Baka replies or cross-worker summaries), optional replyToMessageId (set to the exact `[userMessageId: <id>]` from the user message when explicitly replying to an earlier, delayed, or non-adjacent user question; omit for ordinary adjacent 1-to-1 Q&A), or any combination. Surface genuine user decisions or manual actions as choices (use a 1-option card for manual confirmations), never pure FYI updates or completed work; cards are immutable and stay pinned, so do not nag in chat unless urgency or facts materially change. Send only when something is worth the user's attention, and send nothing otherwise. Reuse the same messageId when retrying the same content.".into(),
+                    description: "Send messages to your user at any point in a Turn (to reply right away, share progress, or deliver results). The user sees only messages you send with SendUser or the final reply passed to sleep; ordinary replies stay internal. Each message may include markdown text, optional attachments (attachment:<id> or maka://session/<worker>/attachments/<id> for images, audio, video, or files), an optional non-blocking inline choice card (choices: 1..8 single/multi options; multiple cards may coexist across messages with unique open ids), a handoff card (handoff.sessionId opens a direct Agent conversation), optional replyToMessageId (set to the exact `[userMessageId: <id>]` from the user message when explicitly replying to an earlier, delayed, or non-adjacent user question; omit for ordinary adjacent 1-to-1 Q&A), or any combination. Surface genuine user decisions or manual actions as choices (use a 1-option card for manual confirmations), never pure FYI updates or completed work; cards are immutable and stay pinned, so do not nag in chat unless urgency or facts materially change. Send only when something is worth the user's attention, and send nothing otherwise. Reuse the same messageId when retrying the same content.".into(),
                     input_schema: serde_json::to_value(schemars::schema_for!(SendUserInput))
                         .expect("SendUser schema"),
+                    output_schema: None,
+                    freeform: None,
+                },
+                nesting: ToolNesting::Nestable,
+                semantics: ToolSemantics::ExclusiveStep,
+                handler: ToolHandler::Prepared(self.clone()),
+            },
+            ToolRegistration {
+                definition: ToolDefinition {
+                    provider: None,
+                    name: GROUP_WORK.into(),
+                    description: "Use GroupWork as soon as two or more workers share one goal, whether they work in parallel or in sequence. Keep conversation and task titles short and natural, using a concise phrase of a few words in the user's language. Keep details in the conversation, choice card or preview. When blocked or awaiting a decision, name the action directly, such as \"Confirm deployment plan\". Supply the full memberSessionIds list (use maka://root/{rootId}/session/{sessionId} for remote members). Reuse the returned id to update the task. Each call replaces membership and choice links, so include all current members and all relevant open SendUser choiceIds. Open choices already flag the task for the user. Set blocked only for a separate blocker requiring user action and clear it when resolved. An empty member list proposes work.".into(),
+                    input_schema: serde_json::to_value(schemars::schema_for!(WorkGroup)).expect("GroupWork schema"),
                     output_schema: None,
                     freeform: None,
                 },
@@ -758,12 +775,12 @@ impl Baka {
             ),
         })
     }
-    pub(super) async fn existing_call(
+    async fn existing_call(
         &self,
         session: &str,
         message_id: &str,
         fingerprint: &str,
-    ) -> Result<Option<u64>, ToolError> {
+    ) -> Result<Option<Call>, ToolError> {
         let Some(call) = self
             .read::<Call>(&call_key(session, message_id))
             .await
@@ -773,7 +790,7 @@ impl Baka {
             return Ok(None);
         };
         if call.message_id == message_id && call.fingerprint == fingerprint {
-            Ok(Some(call.count))
+            Ok(Some(call))
         } else {
             Err(ToolError::Failed(
                 "messageId was already used with different content; choose a new messageId".into(),
@@ -784,9 +801,16 @@ impl Baka {
         &self,
         session: &str,
     ) -> Result<Vec<BakaOpenChoice>, StoreError> {
+        Ok(self.open_choices_index(session).await?.1)
+    }
+
+    async fn open_choices_index(
+        &self,
+        session: &str,
+    ) -> Result<(Option<u64>, Vec<BakaOpenChoice>), StoreError> {
         let key = open_choices_key(session);
-        if let (_, Some(index)) = self.read::<OpenChoicesIndex>(&key).await? {
-            return Ok(index.items);
+        if let (rev, Some(index)) = self.read::<OpenChoicesIndex>(&key).await? {
+            return Ok((rev, index.items));
         }
         let head = self
             .read::<Head>(&head_key(session))
@@ -794,8 +818,42 @@ impl Baka {
             .1
             .unwrap_or_default();
         if head.through == 0 {
-            return Ok(Vec::new());
+            return Ok((None, Vec::new()));
         }
+        let index = OpenChoicesIndex {
+            items: self.scan_open_choices(session).await?,
+        };
+        match self
+            .storage
+            .batch(vec![Self::mutation(key.clone(), None, &index)?])
+            .await
+        {
+            Ok(records) => Ok((Some(records[0].revision), index.items)),
+            Err(StoreError::Conflict { .. }) => {
+                let (rev, current) = self.read::<OpenChoicesIndex>(&key).await?;
+                let index = current.ok_or_else(|| {
+                    StoreError::Unavailable("missing open choices index after backfill".into())
+                })?;
+                Ok((rev, index.items))
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    pub(super) async fn read_open_choices(
+        &self,
+        session: &str,
+    ) -> Result<Vec<BakaOpenChoice>, StoreError> {
+        if let (_, Some(index)) = self
+            .read::<OpenChoicesIndex>(&open_choices_key(session))
+            .await?
+        {
+            return Ok(index.items);
+        }
+        self.scan_open_choices(session).await
+    }
+
+    async fn scan_open_choices(&self, session: &str) -> Result<Vec<BakaOpenChoice>, StoreError> {
         let prefix = messages_prefix(session);
         let mut cursor = None;
         let mut items = Vec::new();
@@ -829,27 +887,14 @@ impl Baka {
             }
             cursor = page.next_after;
         }
-        let index = OpenChoicesIndex { items };
-        match self
-            .storage
-            .batch(vec![Self::mutation(key.clone(), None, &index)?])
-            .await
-        {
-            Ok(_) => Ok(index.items),
-            Err(StoreError::Conflict { .. }) => Ok(self
-                .read::<OpenChoicesIndex>(&key)
-                .await?
-                .1
-                .map_or(index.items, |existing| existing.items)),
-            Err(error) => Err(error),
-        }
+        Ok(items)
     }
 
     /// Append one `SendUser` call atomically: its call record, its messages and the
     /// advanced head commit together. A retried call with the same id and content is
     /// a duplicate; the same id with different content is refused.
     #[allow(clippy::too_many_arguments)]
-    pub(super) async fn append(
+    async fn append(
         &self,
         writer: maka_event_log::root_store::DataWriter,
         artifacts: maka_agent_state::artifacts::ArtifactStore,
@@ -1124,7 +1169,11 @@ impl Baka {
                 };
                 let label = landmark_preview_fields(
                     &message.text,
-                    message.choices.as_ref().map(|c| c.prompt.as_str()),
+                    message
+                        .choices
+                        .as_ref()
+                        .map(|c| c.prompt.as_str())
+                        .or_else(|| message.handoff.as_ref().map(handoff_label)),
                     &message.attachments,
                 );
                 if !label.is_empty() {
@@ -1212,6 +1261,47 @@ impl Baka {
 
 #[derive(Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct WorkGroup {
+    pub id: Option<String>,
+    #[schemars(length(min = 1))]
+    pub title: String,
+    #[serde(default)]
+    pub member_session_ids: Vec<String>,
+    #[serde(default)]
+    pub choice_ids: Vec<String>,
+    #[serde(default)]
+    pub blocked: bool,
+}
+
+impl WorkGroup {
+    fn display_title(&self) -> maka_agent_facts::display::Text {
+        use maka_agent_facts::{display::Text, i18n::tool_title};
+        let count = self.member_session_ids.len();
+        let target = Text::single_line(&self.title).map(|line| {
+            if count > 1 {
+                format!("{} ({count})", line.fallback)
+            } else {
+                line.fallback
+            }
+        });
+        Text::for_locales(|locale| {
+            let action = if self.id.is_some() {
+                tool_title::update_task(locale)
+            } else if count == 0 {
+                tool_title::propose_task(locale)
+            } else {
+                tool_title::group_work(locale)
+            };
+            match &target {
+                Some(target) => tool_title::with_target(locale, action, target),
+                None => action.to_owned(),
+            }
+        })
+    }
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct SendUserInput {
     /// When notifying about a discovery, retain the original record and decision
     /// in this call instead of spending another model step on bookkeeping.
@@ -1227,14 +1317,14 @@ pub(super) struct RecordedBakaMessage {
     pub text: String,
     pub attachments: Vec<crate::contract::BakaAttachment>,
     pub choices: Option<choices::NormalizedChoiceInput>,
-    pub worker_session_id: Option<String>,
+    pub handoff: Option<BakaHandoff>,
     pub reply_to_message_id: Option<String>,
 }
 
 #[derive(Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct SendUserMessage {
-    /// Markdown text shown to the user. May be omitted when `attachments` or `choices` is set.
+    /// Markdown text shown to the user. May be omitted with attachments, choices or a handoff.
     #[serde(default)]
     text: String,
     /// Optional attachments delivered directly to the user: `attachment:<id>` or
@@ -1245,12 +1335,11 @@ struct SendUserMessage {
     /// may coexist across messages; user replies arrive asynchronously as ordinary messages).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     choices: Option<choices::SendUserChoiceInput>,
-    /// Background worker session ID whose result this message reports.
-    /// ALWAYS set this when reporting a specific worker task (especially when multiple
-    /// workers complete in the same Turn—send separate messages with each worker's ID).
-    /// Omit for ordinary Baka replies or cross-worker summaries.
+    #[schemars(
+        description = "Open a managed Agent conversation in direct mode. A bare sessionId uses this machine. For another machine, pass its rootId with sessionId or use maka://root/<rootId>/session/<sessionId>."
+    )]
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    worker_session_id: Option<String>,
+    handoff: Option<BakaHandoff>,
     /// Optional user message ID (from the `[userMessageId: <id>]` tag on user messages)
     /// when explicitly replying to an earlier, delayed, or non-adjacent user message.
     /// Omit for ordinary adjacent Q&A.
@@ -1296,10 +1385,53 @@ struct PreparedBakaReply {
     fingerprint: String,
 }
 
-struct PublishedBakaReply {
-    message_id: String,
-    count: u64,
-    duplicate: bool,
+impl Appended {
+    fn into_success(
+        self,
+        normalized_choices: Vec<Option<choices::NormalizedChoiceInput>>,
+        sleeping: bool,
+    ) -> ToolSuccess {
+        let (call, duplicate) = match self {
+            Self::Recorded(call) => (call, false),
+            Self::Duplicate(call) => (call, true),
+        };
+        let mut output = serde_json::json!({
+            "messageId": call.message_id,
+            "count": call.count,
+            "duplicate": duplicate,
+        });
+        let mut text = if duplicate {
+            format!(
+                "Already sent: {} message(s) with messageId {}. Nothing was sent again.",
+                call.count, call.message_id
+            )
+        } else {
+            format!("Sent {} message(s) to the user.", call.count)
+        };
+        if sleeping {
+            output["sleeping"] = Value::Bool(true);
+            text.push(' ');
+            text.push_str(SLEEP_RECEIPT);
+        }
+        let choices: Vec<_> = normalized_choices
+            .into_iter()
+            .enumerate()
+            .filter_map(|(index, choice)| {
+                let sequence = call.first + index as u64;
+                let choice_id = choice?.into_prompt(sequence).id;
+                Some(serde_json::json!({ "choiceId": choice_id, "sequence": sequence }))
+            })
+            .collect();
+        if !choices.is_empty() {
+            output["choices"] = Value::Array(choices);
+            text.push_str("\nchoices=");
+            text.push_str(&output["choices"].to_string());
+        }
+        ToolSuccess::projected(
+            ToolOutput::Json(output),
+            DurableToolProjection::Text { text },
+        )
+    }
 }
 
 fn prepare_baka_reply(
@@ -1316,22 +1448,25 @@ fn prepare_baka_reply(
         return Err(invalid("messages must not be empty"));
     }
     for message in &mut messages {
-        if let Some(worker_id) = &mut message.worker_session_id {
-            let trimmed = worker_id.trim();
-            if trimmed.is_empty() {
-                return Err(invalid("workerSessionId must not be empty"));
-            }
-            if trimmed.len() != worker_id.len() {
-                *worker_id = trimmed.to_owned();
-            }
-        }
-        if let Some(reply_id) = &mut message.reply_to_message_id {
-            let trimmed = reply_id.trim();
+        if let Some(id) = &mut message.reply_to_message_id {
+            let trimmed = id.trim();
             if trimmed.is_empty() {
                 return Err(invalid("replyToMessageId must not be empty"));
             }
-            if trimmed.len() != reply_id.len() {
-                *reply_id = trimmed.to_owned();
+            if trimmed.len() != id.len() {
+                *id = trimmed.to_owned();
+            }
+        }
+        if let Some(handoff) = &mut message.handoff {
+            for field in [&mut handoff.title, &mut handoff.summary] {
+                if let Some(value) = field {
+                    let trimmed = value.trim();
+                    if trimmed.is_empty() {
+                        *field = None;
+                    } else if trimmed.len() != value.len() {
+                        *value = trimmed.to_owned();
+                    }
+                }
             }
         }
     }
@@ -1339,9 +1474,10 @@ fn prepare_baka_reply(
         message.text.trim().is_empty()
             && message.attachments.is_empty()
             && message.choices.is_none()
+            && message.handoff.is_none()
     }) {
         return Err(invalid(
-            "every message needs non-empty text, at least one attachment, or choices",
+            "every message needs text, an attachment, choices or a handoff",
         ));
     }
     let normalized_choices: Vec<Option<choices::NormalizedChoiceInput>> = messages
@@ -1371,7 +1507,7 @@ fn prepare_baka_reply(
 
 impl ToolPreparer for Baka {
     fn names(&self) -> Vec<String> {
-        vec![SEND_USER.into(), DISMISS_CHOICE.into(), SLEEP.into()]
+        TOOLS.into_iter().map(str::to_owned).collect()
     }
     fn prepare(
         &self,
@@ -1385,10 +1521,48 @@ impl ToolPreparer for Baka {
             if cancellation.is_cancelled() {
                 return Err(ToolRejection::Cancelled);
             }
-            if name != SEND_USER && name != DISMISS_CHOICE && name != SLEEP {
+            if !TOOLS.contains(&name.as_str()) {
                 return Err(ToolRejection::Unavailable);
             }
             let owner = owner.ok_or(ToolRejection::Unavailable)?;
+            if name == GROUP_WORK {
+                let group: WorkGroup = serde_json::from_value(input).map_err(invalid)?;
+                let title = group.display_title();
+                owner
+                    .check_baka_invocation(&context)
+                    .await
+                    .map_err(|message| ToolRejection::PreparationFailed { message })?;
+                return Ok(PreparedEffect::new(move |cancellation| {
+                    Box::pin(async move {
+                        if cancellation.is_cancelled() {
+                            return Err(ToolError::Failed("GroupWork call cancelled".into()));
+                        }
+                        owner
+                            .check_baka_invocation(&context)
+                            .await
+                            .map_err(ToolError::Failed)?;
+                        let (id, write) = owner
+                            .group_work(group, &context.execution.session_id)
+                            .await
+                            .map_err(ToolError::Failed)?;
+                        owner
+                            .store
+                            .data_writer()
+                            .map_err(|e| append_root_error(&e))?
+                            .write(write)
+                            .await
+                            .map_err(|e| append_root_error(&e))?;
+                        Ok(ToolSuccess::projected(
+                            ToolOutput::Json(serde_json::json!({"id":id})),
+                            DurableToolProjection::Text {
+                                text: format!("Work item {id}"),
+                            },
+                        ))
+                    })
+                })
+                .presented("maka.agent.Builtin@1/GroupWork".into())
+                .titled(title));
+            }
             if name == DISMISS_CHOICE {
                 let raw: choices::DismissChoiceInput =
                     serde_json::from_value(input).map_err(invalid)?;
@@ -1469,17 +1643,28 @@ impl ToolPreparer for Baka {
                 })
                 .presented("maka.agent.Builtin@1/DismissChoice".into()));
             }
+            let prepare_reply = |message_id, mut messages: Vec<SendUserMessage>, discovery| {
+                for card in messages.iter_mut().filter_map(|m| m.handoff.as_mut()) {
+                    let member = owner
+                        .work_member(card.root_id.take(), card.session_id.trim())
+                        .map_err(invalid)?;
+                    card.root_id = (member.root_id != owner.data_source.state_domain)
+                        .then_some(member.root_id);
+                    card.session_id = member.session_id;
+                }
+                prepare_baka_reply(
+                    message_id,
+                    messages,
+                    discovery,
+                    context.execution.is_automation(),
+                )
+            };
             if name == SLEEP {
                 let input: SleepInput = serde_json::from_value(input).map_err(invalid)?;
                 let SleepInput { discovery, reply } = input;
                 let (reply, discovery) = match reply {
                     Some(reply) => (
-                        Some(prepare_baka_reply(
-                            reply.message_id,
-                            reply.messages,
-                            discovery,
-                            context.execution.is_automation(),
-                        )?),
+                        Some(prepare_reply(reply.message_id, reply.messages, discovery)?),
                         None,
                     ),
                     None => (None, discovery),
@@ -1514,29 +1699,9 @@ impl ToolPreparer for Baka {
                             )
                             .await?;
                         if let Some(prepared) = reply {
-                            let published = owner
+                            return owner
                                 .publish_baka_reply(context, prepared, SLEEP)
-                                .await?;
-                            let text = if published.duplicate {
-                                format!(
-                                    "Already sent: {} message(s) with messageId {}. Nothing was sent again. Turn ended. You will be woken by a user message, a background task result or a scheduled event.",
-                                    published.count, published.message_id
-                                )
-                            } else {
-                                format!(
-                                    "Sent {} message(s) to the user. Turn ended. You will be woken by a user message, a background task result or a scheduled event.",
-                                    published.count
-                                )
-                            };
-                            return Ok(ToolSuccess::projected(
-                                ToolOutput::Json(serde_json::json!({
-                                    "sleeping": true,
-                                    "messageId": published.message_id,
-                                    "count": published.count,
-                                    "duplicate": published.duplicate,
-                                })),
-                                DurableToolProjection::Text { text },
-                            ));
+                                .await;
                         }
                         if let Some(decision) = discovery {
                             owner
@@ -1551,7 +1716,7 @@ impl ToolPreparer for Baka {
                         Ok(ToolSuccess::projected(
                             ToolOutput::Json(serde_json::json!({ "sleeping": true })),
                             DurableToolProjection::Text {
-                                text: "Turn ended. You will be woken by a user message, a background task result or a scheduled event.".into(),
+                                text: SLEEP_RECEIPT.into(),
                             },
                         ))
                     })
@@ -1559,12 +1724,7 @@ impl ToolPreparer for Baka {
                 .presented("maka.agent.Builtin@1/sleep".into()));
             }
             let input: SendUserInput = serde_json::from_value(input).map_err(invalid)?;
-            let prepared = prepare_baka_reply(
-                input.message_id,
-                input.messages,
-                input.discovery,
-                context.execution.is_automation(),
-            )?;
+            let prepared = prepare_reply(input.message_id, input.messages, input.discovery)?;
             // Checked here and again at execution: state can change in between.
             owner
                 .check_baka_invocation(&context)
@@ -1575,25 +1735,7 @@ impl ToolPreparer for Baka {
                     if cancellation.is_cancelled() {
                         return Err(ToolError::Failed("SendUser call cancelled".into()));
                     }
-                    let published = owner
-                        .publish_baka_reply(context, prepared, SEND_USER)
-                        .await?;
-                    let text = if published.duplicate {
-                        format!(
-                            "Already sent: {} message(s) with messageId {}. Nothing was sent again.",
-                            published.count, published.message_id
-                        )
-                    } else {
-                        format!("Sent {} message(s) to the user.", published.count)
-                    };
-                    Ok(ToolSuccess::projected(
-                        ToolOutput::Json(serde_json::json!({
-                            "messageId": published.message_id,
-                            "count": published.count,
-                            "duplicate": published.duplicate,
-                        })),
-                        DurableToolProjection::Text { text },
-                    ))
+                    owner.publish_baka_reply(context, prepared, SEND_USER).await
                 })
             })
             .presented("maka.agent.Builtin@1/SendUser".into()))
@@ -1607,7 +1749,7 @@ impl Owner {
         context: ToolCallContext,
         reply: PreparedBakaReply,
         tool: &'static str,
-    ) -> Result<PublishedBakaReply, ToolError> {
+    ) -> Result<ToolSuccess, ToolError> {
         let runs = self.runs.lock().await;
         if runs.closing {
             return Err(ToolError::Failed(format!("{tool} unavailable")));
@@ -1656,55 +1798,22 @@ impl Owner {
                     .is_proactive_baka_run(context.execution.run_id)
                     .await
                     .map_err(ToolError::Failed)?;
-            let appended = if let Some(count) = captured
+            let appended = if let Some(call) = captured
                 .baka
                 .existing_call(&context.execution.session_id, &message_id, &fingerprint)
                 .await?
             {
-                Appended::Duplicate(count)
+                Appended::Duplicate(call)
             } else {
                 let at = now();
                 let call_digest = call_key(&context.execution.session_id, &message_id);
                 let mut recorded = Vec::with_capacity(raw_messages.len());
                 let mut pending_copies = Vec::new();
                 for (msg_index, (msg, choice)) in raw_messages
-                    .iter()
-                    .zip(normalized_choices.iter())
+                    .into_iter()
+                    .zip(normalized_choices.iter().cloned())
                     .enumerate()
                 {
-                    let worker_session_id = match msg.worker_session_id.as_deref() {
-                        Some(raw) => {
-                            if raw == context.execution.session_id {
-                                return Err(ToolError::Failed(
-                                    "workerSessionId must not refer to the Baka session itself"
-                                        .into(),
-                                ));
-                            }
-                            match captured.session(raw).await {
-                                Ok(_) => {
-                                    let is_room = captured
-                                        .rooms()
-                                        .map_err(ToolError::Failed)?
-                                        .exists(raw)
-                                        .await
-                                        .map_err(|error| ToolError::Failed(error.to_string()))?;
-                                    if is_room {
-                                        return Err(ToolError::Failed(format!(
-                                            "workerSessionId '{raw}' must refer to a worker session, not a Room"
-                                        )));
-                                    }
-                                    Some(raw.to_owned())
-                                }
-                                Err(error) if error == "agent_session_unavailable" => {
-                                    return Err(ToolError::Failed(format!(
-                                        "workerSessionId '{raw}' does not refer to a known session"
-                                    )));
-                                }
-                                Err(error) => return Err(ToolError::Failed(error)),
-                            }
-                        }
-                        None => None,
-                    };
                     let reply_to_message_id = match msg.reply_to_message_id.as_deref() {
                         Some(raw) => {
                             let queue = captured.durable.queue();
@@ -1769,10 +1878,10 @@ impl Owner {
                         .map_err(ToolError::Failed)?;
                     pending_copies.extend(copies);
                     recorded.push(RecordedBakaMessage {
-                        text: msg.text.clone(),
+                        text: msg.text,
                         attachments,
-                        choices: choice.clone(),
-                        worker_session_id,
+                        choices: choice,
+                        handoff: msg.handoff,
                         reply_to_message_id,
                     });
                 }
@@ -1797,10 +1906,6 @@ impl Owner {
                     )
                     .await?
             };
-            let (count, duplicate) = match appended {
-                Appended::Recorded(count) => (count, false),
-                Appended::Duplicate(count) => (count, true),
-            };
             if let Some(decision) = discovery {
                 captured
                     .record_discovery_decision(
@@ -1816,11 +1921,7 @@ impl Owner {
                         ))
                     })?;
             }
-            Ok(PublishedBakaReply {
-                message_id,
-                count,
-                duplicate,
-            })
+            Ok(appended.into_success(normalized_choices, tool == SLEEP))
         });
         drop(runs);
         job.await
@@ -2078,7 +2179,10 @@ impl Owner {
             return Ok(());
         }
         if let Some(reply) = pending_reply
-            && reply.normalized_choices.iter().any(Option::is_some)
+            && reply
+                .messages
+                .iter()
+                .any(|msg| msg.choices.is_some() || msg.handoff.is_some())
         {
             return Ok(());
         }
@@ -2103,7 +2207,10 @@ impl Owner {
                 return Ok(());
             }
         };
-        if sent_messages.iter().any(|msg| msg.choices.is_some()) {
+        if sent_messages
+            .iter()
+            .any(|msg| msg.choices.is_some() || msg.handoff.is_some())
+        {
             return Ok(());
         }
 
@@ -2702,6 +2809,9 @@ impl Owner {
             },
         ];
         let create = Create {
+            baka_work_mode: None,
+            home_room: None,
+            guest_agent: false,
             layout: None,
             host_capabilities: Default::default(),
             incognito: false,
@@ -3012,6 +3122,14 @@ impl Owner {
     }
 }
 
+fn handoff_label(handoff: &BakaHandoff) -> &str {
+    handoff
+        .title
+        .as_deref()
+        .or(handoff.summary.as_deref())
+        .unwrap_or(&handoff.session_id)
+}
+
 pub(super) fn preview_message(message: &BakaMessage) -> String {
     let text = preview(&message.text);
     if !text.is_empty() {
@@ -3022,6 +3140,9 @@ pub(super) fn preview_message(message: &BakaMessage) -> String {
         if !prompt.is_empty() {
             return prompt;
         }
+    }
+    if let Some(handoff) = &message.handoff {
+        return preview(handoff_label(handoff));
     }
     match message.attachments.as_slice() {
         [] => String::new(),
@@ -3052,18 +3173,19 @@ struct BakaLandmarkEntry {
     attachments: Vec<BakaLandmarkAttachment>,
     #[serde(default)]
     choices: Option<BakaLandmarkChoice>,
+    handoff: Option<BakaHandoff>,
     #[serde(default)]
     turn_id: Option<String>,
 }
 
 fn landmark_preview_fields(
     text: &str,
-    choice_prompt: Option<&str>,
+    card_label: Option<&str>,
     attachments: &[BakaLandmarkAttachment],
 ) -> String {
     let mut summary = preview(text);
     if summary.is_empty()
-        && let Some(prompt) = choice_prompt
+        && let Some(prompt) = card_label
     {
         summary = preview(prompt);
     }
@@ -3082,9 +3204,8 @@ fn landmark_preview_fields(
 
 fn preview(text: &str) -> String {
     text.split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .chars()
+        .flat_map(|word| std::iter::once(' ').chain(word.chars()))
+        .skip(1)
         .take(160)
         .collect()
 }
@@ -3169,11 +3290,31 @@ pub(super) fn baka_prompt(
     text.push_str("\n\n");
     text.push_str(&baka_i18n::prompt_runtime(language, room));
     text.push('\n');
-    text.push_str(if can_send && has("SessionCreate") {
-        baka_i18n::prompt_delegation(language)
+    if can_send && has("SessionCreate") {
+        text.push_str(match language {
+            Language::ZH_CN => concat!(
+                "单个独立事项用 SessionCreate 创建一个 worker，自动形成 1:1 任务。用 SessionManage 更新对话标题。对话和任务标题要简短自然，按用户所用语言浓缩成几个词的短语。细节放在对话、选择卡或预览里。遇到阻塞或需要决策时，直接写出要做的事，例如「确认发布方案」。\n",
+                "为同一目标派出两个及以上 worker 时，无论并行还是接力，都要立即用 GroupWork 合并为一项任务。写清 title，传入完整的 memberSessionIds。后续用返回的 id 更新，每次都传全部成员和仍有效的 choiceIds。\n",
+                "普通结果直接用 SendUser 汇报。需要用户决策或确认时，用 SendUser 的 messages[].choices 发选择卡，再用 GroupWork 把卡片 id 绑定到对应任务的 choiceIds。选择卡会自动提醒用户。只有卡片之外还需要用户处理的事才设 blocked，解决后清除。处理完 worker 的结果且没有待办时，任务自动完成。\n",
+                "用户要直聊 Agent 或亲自接手时，带上背景用 SessionCreate(workMode:\"direct\") 创建对话，同一轮用 SendUser 的 messages[].handoff 递交对话卡片，跨机时带上 rootId 和 sessionId，停止转发。\n"
+            ),
+            Language::ZH_TW | Language::ZH_HK => concat!(
+                "單一獨立事項用 SessionCreate 建立一個 worker，自動形成 1:1 任務。用 SessionManage 更新對話標題。對話和任務標題要簡短自然，依使用者所用的語言濃縮成幾個詞的短語。細節放在對話、選擇卡或預覽裡。遇到阻礙或需要決策時，直接寫出要做的事，例如「確認發布方案」。\n",
+                "為同一目標派出兩個以上的 worker 時，無論平行還是接力，都要立即用 GroupWork 合併為一項任務。寫清 title，傳入完整的 memberSessionIds。後續用回傳的 id 更新，每次都傳入全部成員和仍有效的 choiceIds。\n",
+                "一般結果直接用 SendUser 回報。需要使用者決策或確認時，用 SendUser 的 messages[].choices 發送選擇卡，再用 GroupWork 把卡片 id 綁定到對應任務的 choiceIds。選擇卡會自動提醒使用者。只有卡片之外還需要使用者處理的事才設 blocked，解決後清除。處理完 worker 的結果且沒有待辦時，任務自動完成。\n",
+                "使用者要直聊 Agent 或親自接手時，帶上背景用 SessionCreate(workMode:\"direct\") 建立對話，同一輪用 SendUser 的 messages[].handoff 遞交對話卡片，跨機時帶上 rootId 和 sessionId，停止轉發。\n"
+            ),
+            _ => concat!(
+                "For an independent piece of work, create one worker with SessionCreate. This automatically creates a 1:1 task. Use SessionManage to keep the conversation title current. Keep conversation and task titles short and natural, using a concise phrase of a few words in the user's language. Keep details in the conversation, choice card or preview. When blocked or awaiting a decision, name the action directly, such as \"Confirm deployment plan\".\n",
+                "As soon as two or more workers share a goal, group them into one task with GroupWork, whether they work in parallel or in sequence. Supply the title and the full memberSessionIds list. Reuse the returned id for updates, always including all members and all relevant open choiceIds.\n",
+                "Report routine results directly with SendUser. When the user needs to decide or confirm, send a card via SendUser messages[].choices, then link its id to the task via GroupWork choiceIds. Open cards already alert the user. Set blocked only for a separate blocker requiring user action and clear it when resolved. Tasks finish automatically once you handle the worker results and no action remains.\n",
+                "For direct chat or takeover, include context in SessionCreate(workMode:\"direct\"). In the same turn, send its sessionId via SendUser messages[].handoff, include rootId for another machine, and stop relaying.\n"
+            ),
+        });
+        text.push_str(baka_i18n::prompt_delegation(language));
     } else {
-        baka_i18n::prompt_no_delegation(language)
-    });
+        text.push_str(baka_i18n::prompt_no_delegation(language));
+    }
     if let Some(fact) = baka_modality_fact(language, modalities) {
         text.push('\n');
         text.push_str(&fact);
@@ -3202,24 +3343,11 @@ fn send_user_fingerprint(
     discovery: &Option<DiscoveryDecision>,
 ) -> Result<String, serde_json::Error> {
     let has_reply_targets = messages.iter().any(|m| m.reply_to_message_id.is_some());
-    let has_worker_sources = messages.iter().any(|m| m.worker_session_id.is_some());
     let has_choices = normalized_choices.iter().any(Option::is_some);
     let has_attachments = messages.iter().any(|m| !m.attachments.is_empty());
-    type ReplyFingerprintRow<'a> = (
-        &'a str,
-        &'a [String],
-        Option<&'a choices::NormalizedChoiceInput>,
-        Option<&'a str>,
-        Option<&'a str>,
-    );
-    type WorkerFingerprintRow<'a> = (
-        &'a str,
-        &'a [String],
-        Option<&'a choices::NormalizedChoiceInput>,
-        Option<&'a str>,
-    );
-    let bytes = if has_reply_targets {
-        let canonical: Vec<ReplyFingerprintRow<'_>> = messages
+    let has_handoffs = messages.iter().any(|m| m.handoff.is_some());
+    let bytes = if has_reply_targets || has_handoffs {
+        let canonical: Vec<_> = messages
             .iter()
             .zip(normalized_choices.iter())
             .map(|(m, c)| {
@@ -3227,26 +3355,17 @@ fn send_user_fingerprint(
                     m.text.as_str(),
                     m.attachments.as_slice(),
                     c.as_ref(),
-                    m.worker_session_id.as_deref(),
+                    (), // Fixed null slot in the persisted reply wire hash.
                     m.reply_to_message_id.as_deref(),
                 )
             })
             .collect();
-        serde_json::to_vec(&(&canonical, discovery))?
-    } else if has_worker_sources {
-        let canonical: Vec<WorkerFingerprintRow<'_>> = messages
-            .iter()
-            .zip(normalized_choices.iter())
-            .map(|(m, c)| {
-                (
-                    m.text.as_str(),
-                    m.attachments.as_slice(),
-                    c.as_ref(),
-                    m.worker_session_id.as_deref(),
-                )
-            })
-            .collect();
-        serde_json::to_vec(&(&canonical, discovery))?
+        if has_handoffs {
+            let handoffs: Vec<_> = messages.iter().map(|m| m.handoff.as_ref()).collect();
+            serde_json::to_vec(&(&canonical, discovery, handoffs))?
+        } else {
+            serde_json::to_vec(&(&canonical, discovery))?
+        }
     } else if has_choices {
         let canonical: Vec<(&str, &[String], Option<&choices::NormalizedChoiceInput>)> = messages
             .iter()
@@ -3503,7 +3622,7 @@ mod prompt_tests {
             text: "Hello".into(),
             attachments: Vec::new(),
             choices: None,
-            worker_session_id: None,
+            handoff: None,
             reply_to_message_id: None,
         }];
         let legacy_text = hex::encode(Sha256::digest(
@@ -3531,7 +3650,7 @@ mod prompt_tests {
             text: "See chart".into(),
             attachments: vec!["attachment:att-1".into()],
             choices: None,
-            worker_session_id: None,
+            handoff: None,
             reply_to_message_id: None,
         }];
         let legacy_att_msgs = vec![LegacyMessage {
@@ -3589,7 +3708,7 @@ mod prompt_tests {
             text: String::new(),
             attachments: Vec::new(),
             choices: None,
-            worker_session_id: None,
+            handoff: None,
             reply_to_message_id: None,
         }];
         assert_eq!(
@@ -4030,6 +4149,7 @@ mod prompt_tests {
                         mcp_revision: None,
                         compaction_prompt: None,
                         memory_projection: None,
+                        work_facts_delta: None,
                         memory_admission: Default::default(),
                         automatic_memory_epoch: None,
                         system_prompt: blob.clone(),
@@ -4102,7 +4222,7 @@ mod prompt_tests {
                             choices: None,
                             at: 3_010,
                             turn_id: Some("t-async".into()),
-                            worker_session_id: None,
+                            handoff: None,
                             reply_to_message_id: None,
                         })
                         .unwrap(),
@@ -4322,7 +4442,7 @@ mod prompt_tests {
                             choices: None,
                             at: 1_000,
                             turn_id: Some("t-1".into()),
-                            worker_session_id: None,
+                            handoff: None,
                             reply_to_message_id: None,
                         })
                         .unwrap(),
@@ -4373,7 +4493,7 @@ mod prompt_tests {
                             choices: None,
                             at: 2_000,
                             turn_id: Some("t-2".into()),
-                            worker_session_id: None,
+                            handoff: None,
                             reply_to_message_id: None,
                         })
                         .unwrap(),
@@ -4435,7 +4555,7 @@ mod prompt_tests {
                             choices: None,
                             at: 3_000,
                             turn_id: Some("tb-1".into()),
-                            worker_session_id: None,
+                            handoff: None,
                             reply_to_message_id: None,
                         })
                         .unwrap(),
@@ -4889,7 +5009,7 @@ mod prompt_tests {
             text: value.into(),
             attachments: Vec::new(),
             choices: None,
-            worker_session_id: None,
+            handoff: None,
             reply_to_message_id: None,
         };
         let prepared = prepare_baka_reply(" result-1 ".into(), vec![text("Hello")], None, false)
@@ -4922,7 +5042,7 @@ mod prompt_tests {
     async fn baka_tool_contracts_register_expected_nesting_semantics_and_schema() {
         let (_dir, _store, baka) = temp_baka_store("tool_desc_").await;
         let defs = baka.tools();
-        for name in [SEND_USER, DISMISS_CHOICE, SLEEP] {
+        for name in TOOLS {
             let tool = defs
                 .iter()
                 .find(|t| t.definition.name == name)
@@ -4986,7 +5106,7 @@ mod prompt_tests {
                             choices: Some(mk_prompt("closed_old", true)),
                             at: 100,
                             turn_id: Some("t1".into()),
-                            worker_session_id: None,
+                            handoff: None,
                             reply_to_message_id: None,
                         })
                         .unwrap(),
@@ -5006,7 +5126,7 @@ mod prompt_tests {
                             choices: Some(mk_prompt("open_old", false)),
                             at: 101,
                             turn_id: Some("t2".into()),
-                            worker_session_id: None,
+                            handoff: None,
                             reply_to_message_id: None,
                         })
                         .unwrap(),
@@ -5041,6 +5161,91 @@ mod prompt_tests {
     }
 
     #[tokio::test]
+    async fn send_user_and_sleep_replay_original_choice_receipts_after_dismissal() {
+        use super::settings_test_support::{Boundary, Script, mock_ai, tool_call};
+        use maka_agent_facts::{
+            artifact::ToolReturn, durable::Fact, tool_output::StoredToolResult,
+        };
+        use serde_json::json;
+
+        let mock = mock_ai(Arc::new(Script::default()), |_, _, n| async move {
+            let batch = json!({
+                "messageId": "cards",
+                "messages": [
+                    {"choices": {"id": "deploy", "prompt": "Deploy?", "options": [{"id": "yes", "label": "Yes"}]}},
+                    {"text": "Check the logs."},
+                    {"choices": {"prompt": "Done?", "options": [{"id": "done", "label": "Done"}]}}
+                ]
+            });
+            match n {
+                0 => tool_call("start".into(), SEND_USER, json!({
+                    "messageId": "start", "messages": [{"text": "Ready."}]
+                })),
+                1 => tool_call("send".into(), SEND_USER, batch),
+                2 => tool_call("close".into(), DISMISS_CHOICE, json!({"id": "deploy"})),
+                3 => tool_call("retry".into(), SLEEP, json!({"reply": batch})),
+                _ => tool_call(format!("sleep{n}"), SLEEP, json!({})),
+            }
+        })
+        .await;
+        let fx = Boundary::open_baka_with_decisions(mock, None).await;
+        let session = open_baka_on(&fx).await;
+        let sent = send_baka(&fx, &session, "prepare deployment").await;
+        fx.wait_done(&session, &sent).await;
+        let messages = fx.owner.baka.recent_messages(&session, 10).await.unwrap();
+        assert_eq!(messages.len(), 4);
+        let first = messages[1].choices.as_ref().unwrap();
+        assert_eq!(first.id, "deploy");
+        assert!(first.resolution.is_some());
+        assert_eq!(messages[3].choices.as_ref().unwrap().id, "D4");
+
+        let run = fx.owner.durable.latest_run(session).await.unwrap().unwrap();
+        let mut receipts = Vec::new();
+        for entry in fx.owner.durable.history(run, 0, 512).await.unwrap() {
+            let Fact::LocalToolReturned { result, .. } = entry.fact else {
+                continue;
+            };
+            let stored: ToolReturn<StoredToolResult> =
+                fx.owner.run_content(run, &result).await.unwrap();
+            let StoredToolResult::Inline(body) = stored.body else {
+                panic!("expected inline receipt");
+            };
+            receipts.push(*body);
+        }
+        let [start, send, _, retry] = receipts.as_slice() else {
+            panic!("unexpected tool returns: {receipts:?}");
+        };
+        assert_eq!(
+            start.output,
+            ToolOutput::Json(json!({"messageId": "start", "count": 1, "duplicate": false}))
+        );
+        let choices = json!([
+            {"choiceId": "deploy", "sequence": 2},
+            {"choiceId": "D4", "sequence": 4}
+        ]);
+        assert_eq!(
+            send.output,
+            ToolOutput::Json(json!({
+                "messageId": "cards", "count": 3, "duplicate": false, "choices": choices
+            }))
+        );
+        assert_eq!(
+            retry.output,
+            ToolOutput::Json(json!({
+                "messageId": "cards", "count": 3, "duplicate": true, "choices": choices, "sleeping": true
+            }))
+        );
+        for receipt in [send, retry] {
+            let DurableToolProjection::Text { text } = &receipt.projection else {
+                panic!("expected text receipt");
+            };
+            let (_, cards) = text.split_once("\nchoices=").expect("choice receipt");
+            assert_eq!(serde_json::from_str::<Value>(cards).unwrap(), choices);
+        }
+        fx.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn append_rejects_duplicate_open_choice_ids_and_dismiss_allows_reuse() {
         let (_dir, store, baka) = temp_baka_store("dup_").await;
         let writer = store.data_writer().expect("data writer");
@@ -5060,7 +5265,7 @@ mod prompt_tests {
                 }],
                 allow_other: false,
             }),
-            worker_session_id: None,
+            handoff: None,
             reply_to_message_id: None,
         };
 
@@ -5177,7 +5382,7 @@ mod prompt_tests {
                 at: 10_000 + seq as i64,
                 turn_id: Some(format!("turn-{seq}")),
                 discovery: None,
-                worker_session_id: None,
+                handoff: None,
                 reply_to_message_id: None,
             };
             mutations.push(Mutation {
@@ -5256,7 +5461,7 @@ mod prompt_tests {
                 at: 20_000 + seq as i64,
                 turn_id: Some(format!("st-{seq}")),
                 discovery: None,
-                worker_session_id: None,
+                handoff: None,
                 reply_to_message_id: None,
             };
             sparse_mutations.push(Mutation {
@@ -5296,141 +5501,6 @@ mod prompt_tests {
     }
 
     #[tokio::test]
-    async fn append_persists_distinct_worker_session_ids_in_same_turn_and_reloads_cleanly() {
-        let (_dir, root, baka) = temp_baka_store("s_multi_worker_").await;
-        let writer = root.data_writer().expect("data writer");
-        let artifacts = maka_agent_state::artifacts::ArtifactStore::new(writer.clone());
-        let session = "s_baka_multi_worker";
-        let shared_turn = "turn-shared-multi-worker";
-
-        // Two separate SendUser calls in the same turn reporting two independent workers.
-        baka.append(
-            writer.clone(),
-            artifacts.clone(),
-            Vec::new(),
-            session,
-            shared_turn,
-            true,
-            "m-worker-a",
-            "fp-worker-a",
-            vec![RecordedBakaMessage {
-                text: "Worker A completed Git check.".into(),
-                attachments: Vec::new(),
-                choices: None,
-                worker_session_id: Some("worker-git".into()),
-                reply_to_message_id: None,
-            }],
-            10_000,
-            None,
-        )
-        .await
-        .expect("append worker A report");
-
-        baka.append(
-            writer.clone(),
-            artifacts.clone(),
-            Vec::new(),
-            session,
-            shared_turn,
-            true,
-            "m-worker-b",
-            "fp-worker-b",
-            vec![
-                RecordedBakaMessage {
-                    text: "Worker B finished doc count.".into(),
-                    attachments: Vec::new(),
-                    choices: None,
-                    worker_session_id: Some("worker-docs".into()),
-                    reply_to_message_id: None,
-                },
-                RecordedBakaMessage {
-                    text: "Ordinary follow-up note without worker source.".into(),
-                    attachments: Vec::new(),
-                    choices: None,
-                    worker_session_id: None,
-                    reply_to_message_id: None,
-                },
-            ],
-            10_500,
-            None,
-        )
-        .await
-        .expect("append worker B report and ordinary note");
-
-        // Reload via both forward `page` and tail `page_before` and verify exact per-message attribution.
-        let (_, forward, more) = baka.page(session, 0, 20).await.unwrap();
-        assert!(!more);
-        assert_eq!(forward.len(), 3);
-        assert_eq!(forward[0].turn_id.as_deref(), Some(shared_turn));
-        assert_eq!(forward[0].worker_session_id.as_deref(), Some("worker-git"));
-        assert_eq!(forward[1].turn_id.as_deref(), Some(shared_turn));
-        assert_eq!(forward[1].worker_session_id.as_deref(), Some("worker-docs"));
-        assert_eq!(forward[2].turn_id.as_deref(), Some(shared_turn));
-        assert_eq!(forward[2].worker_session_id, None);
-
-        let (_, tail, next_before) = baka.page_before(session, None, 20).await.unwrap();
-        assert_eq!(next_before, None);
-        assert_eq!(tail, forward);
-
-        // Legacy persisted JSON without `workerSessionId` deserializes cleanly as `None`.
-        let legacy_json = serde_json::json!({
-            "sequence": 9,
-            "messageId": "m-legacy",
-            "index": 0,
-            "text": "Legacy Baka reply",
-            "at": 11_000,
-            "turnId": "turn-legacy"
-        });
-        let legacy: BakaMessage = serde_json::from_value(legacy_json).expect("legacy BakaMessage");
-        assert_eq!(legacy.worker_session_id, None);
-
-        // prepare_baka_reply rejects blank workerSessionId and distinguishes fingerprints.
-        let blank_err = prepare_baka_reply(
-            "m-blank".into(),
-            vec![SendUserMessage {
-                text: "Hello".into(),
-                attachments: Vec::new(),
-                choices: None,
-                worker_session_id: Some("   ".into()),
-                reply_to_message_id: None,
-            }],
-            None,
-            false,
-        );
-        assert!(blank_err.is_err());
-
-        let fp_a = prepare_baka_reply(
-            "m-fp".into(),
-            vec![SendUserMessage {
-                text: "Done".into(),
-                attachments: Vec::new(),
-                choices: None,
-                worker_session_id: Some(" worker-a ".into()),
-                reply_to_message_id: None,
-            }],
-            None,
-            false,
-        )
-        .expect("fp_a")
-        .fingerprint;
-        let fp_b = prepare_baka_reply(
-            "m-fp".into(),
-            vec![SendUserMessage {
-                text: "Done".into(),
-                attachments: Vec::new(),
-                choices: None,
-                worker_session_id: Some("worker-b".into()),
-                reply_to_message_id: None,
-            }],
-            None,
-            false,
-        )
-        .expect("fp_b")
-        .fingerprint;
-        assert_ne!(fp_a, fp_b);
-    }
-
-    #[tokio::test]
     async fn append_persists_reply_to_message_id_and_rejects_blank_targets() {
         let (_dir, root, baka) = temp_baka_store("s_reply_target_").await;
         let writer = root.data_writer().expect("data writer");
@@ -5452,14 +5522,14 @@ mod prompt_tests {
                     text: "Answering your earlier question.".into(),
                     attachments: Vec::new(),
                     choices: None,
-                    worker_session_id: None,
+                    handoff: None,
                     reply_to_message_id: Some("user-msg-1".into()),
                 },
                 RecordedBakaMessage {
                     text: "Ordinary adjacent follow-up.".into(),
                     attachments: Vec::new(),
                     choices: None,
-                    worker_session_id: None,
+                    handoff: None,
                     reply_to_message_id: None,
                 },
             ],
@@ -5501,7 +5571,7 @@ mod prompt_tests {
                 text: "Hello".into(),
                 attachments: Vec::new(),
                 choices: None,
-                worker_session_id: None,
+                handoff: None,
                 reply_to_message_id: Some("   ".into()),
             }],
             None,
@@ -5515,7 +5585,7 @@ mod prompt_tests {
                 text: "Done".into(),
                 attachments: Vec::new(),
                 choices: None,
-                worker_session_id: None,
+                handoff: None,
                 reply_to_message_id: None,
             }],
             None,
@@ -5529,7 +5599,7 @@ mod prompt_tests {
                 text: "Done".into(),
                 attachments: Vec::new(),
                 choices: None,
-                worker_session_id: None,
+                handoff: None,
                 reply_to_message_id: Some(" msg-1 ".into()),
             }],
             None,
@@ -5537,6 +5607,10 @@ mod prompt_tests {
         )
         .expect("fp_reply")
         .fingerprint;
+        assert_eq!(
+            fp_reply,
+            hex::encode(Sha256::digest(br#"[[["Done",[],null,null,"msg-1"]],null]"#))
+        );
         assert_ne!(fp_plain, fp_reply);
     }
 
@@ -5595,7 +5669,7 @@ mod prompt_tests {
                         choices: Some(prompt),
                         at,
                         turn_id: Some(format!("turn-{seq}")),
-                        worker_session_id: None,
+                        handoff: None,
                         reply_to_message_id: None,
                     })
                     .unwrap(),
@@ -5828,7 +5902,7 @@ mod prompt_tests {
                         choices: Some(prompt),
                         at,
                         turn_id: Some(format!("turn-{seq}")),
-                        worker_session_id: None,
+                        handoff: None,
                         reply_to_message_id: None,
                     })
                     .unwrap(),
@@ -6071,6 +6145,1473 @@ mod prompt_tests {
     }
 
     #[tokio::test]
+    async fn work_items_adopt_direct_and_detach_return_facts_once() {
+        use super::settings_test_support::{
+            Boundary, Script, last_user, mock_ai, reply, tool_call,
+        };
+        use serde_json::json;
+        let (script, started, release) = Script::new();
+        let mock = mock_ai(script.clone(), |script, req, n| async move {
+            let text = last_user(&req);
+            if text == "check release" {
+                script.pause().await;
+                return reply("release ready");
+            }
+            script
+                .outputs
+                .lock()
+                .await
+                .push(req.messages.last().unwrap().text.clone());
+            tool_call(format!("sleep-{n}"), SLEEP, json!({}))
+        })
+        .await;
+        let fx = Boundary::open(mock, true).await;
+        let baka = open_baka_on(&fx).await;
+        let user = fx.create_session_with_tools("ordinary", &[]).await;
+        let change = "changeBakaWorkItem";
+        let read = "bakaWorkItems";
+        let init = send_baka(&fx, &baka, "start").await;
+        fx.wait_done(&baka, &init).await;
+        let initial = fx.query("observe", json!({"sessionId":baka})).await;
+        let request = fx.request();
+        let mut subscription = request
+            .subscribe(
+                "agent",
+                0,
+                "watchBakaWorkItems".into(),
+                json!({}),
+                Default::default(),
+            )
+            .unwrap()
+            .await
+            .unwrap();
+        assert_eq!(subscription.recv().await.unwrap()["items"], json!([]));
+        let adopted = fx
+            .mutate(
+                change,
+                json!({"kind":"adopt","sessionId":user,"mode":"direct"}),
+            )
+            .await;
+        let root = fx.root.root_id();
+        assert_eq!(adopted["id"], format!("maka://root/{root}/session/{user}"));
+        let snapshot = fx.query(read, json!({})).await;
+        assert_eq!(subscription.recv().await.unwrap(), snapshot);
+        assert_eq!(snapshot["items"][0]["id"], adopted["id"]);
+        assert_eq!(snapshot["items"][0]["members"][0]["rootId"], root);
+        assert_eq!(snapshot["items"][0]["members"][0]["sessionId"], user);
+        assert_eq!(snapshot["items"][0]["members"][0]["adopted"], true);
+        assert_eq!(snapshot["items"][0]["mode"], "direct");
+        assert_eq!(snapshot["items"][0]["bucket"], "done");
+        let sent = fx.send(&user, json!("check release")).await;
+        started.await.unwrap();
+        assert_eq!(
+            subscription.recv().await.unwrap()["items"][0]["bucket"],
+            "in_progress"
+        );
+        drop(subscription);
+        drop(request);
+        assert_eq!(
+            fx.query(read, json!({})).await["items"][0]["bucket"],
+            "in_progress"
+        );
+        release.send(()).unwrap();
+        fx.wait_done(&user, &sent).await;
+        fx.owner.run_baka_wake_pass().await.unwrap();
+        assert_eq!(
+            fx.query("observe", json!({"sessionId":baka})).await["latestRunId"],
+            initial["latestRunId"]
+        );
+        assert_eq!(
+            fx.query(read, json!({})).await["items"][0]["bucket"],
+            "done"
+        );
+        for message in ["status", "anything else"] {
+            let sent = send_baka(&fx, &baka, message).await;
+            fx.wait_done(&baka, &sent).await;
+        }
+        let notes = script.all().await;
+        assert_eq!(notes.len(), 3, "{notes:?}");
+        let notes = &notes[1..];
+        assert!(
+            notes[0].contains("<work_facts_delta>")
+                && notes[0].contains("check release")
+                && notes[0].contains("release ready"),
+            "{notes:?}"
+        );
+        assert!(
+            notes[1].contains("anything else") && !notes[1].contains("<work_facts_delta>"),
+            "{notes:?}"
+        );
+        let before = fx.query("observe", json!({"sessionId":baka})).await;
+        fx.mutate(
+            change,
+            json!({"kind":"set_mode","id":user,"mode":"delegated"}),
+        )
+        .await;
+        fx.owner.run_baka_wake_pass().await.unwrap();
+        fx.wait_idle(&baka).await;
+        assert_eq!(
+            fx.query("observe", json!({"sessionId":baka})).await["latestRunId"],
+            before["latestRunId"]
+        );
+        let sent = send_baka(&fx, &baka, "mode change").await;
+        fx.wait_done(&baka, &sent).await;
+        let notes = script.all().await;
+        let handoff = notes.last().unwrap();
+        assert!(
+            handoff.contains("delegated") && !handoff.contains("release ready"),
+            "{notes:?}"
+        );
+        fx.mutate(change, json!({"kind":"set_mode","id":user,"mode":"direct"}))
+            .await;
+        let direct = fx.query(read, json!({})).await;
+        assert_eq!(direct["items"][0]["bucket"], "done");
+        assert_eq!(direct["items"][0]["members"][0]["archived"], false);
+        let sent = fx.send(&user, json!("check release")).await;
+        fx.wait_done(&user, &sent).await;
+        assert_eq!(
+            fx.query(read, json!({})).await["items"][0]["bucket"],
+            "done"
+        );
+        fx.mutate(change, json!({"kind":"detach","sessionId":user}))
+            .await;
+        assert_eq!(fx.query(read, json!({})).await["items"], json!([]));
+        let observed = fx.query("observe", json!({"sessionId":user})).await;
+        assert_eq!(observed["session"]["title"], "ordinary");
+        assert_eq!(observed["session"]["parentSessionId"], Value::Null);
+        assert_eq!(observed["session"]["archived"], false);
+        fx.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn work_items_persist_once_at_admission_even_on_failure_and_cancellation() {
+        use super::settings_test_support::{
+            Boundary, MODEL, Script, last_baka_user, mock_ai, reply, tool_call,
+        };
+        use maka_agent_facts::{
+            durable::Trigger,
+            input::{DeliveredMessage, RunInput},
+            message::MessageOrigin,
+        };
+        use maka_mock_ai::{HttpErrorSpec, NormalizedRole, TurnPlan};
+        use serde_json::json;
+
+        let (script, started, release) = Script::new();
+        let (record, mut requests) = tokio::sync::mpsc::unbounded_channel();
+        let mock = mock_ai(script, move |script, req, n| {
+            let record = record.clone();
+            async move {
+                if req.system_text.iter().chain(req.messages.iter().map(|m| &m.text))
+                    .any(|text| text.contains("COMPACT_CHOICE_HISTORY"))
+                {
+                    return reply("Release discussion summarized.");
+                }
+                let user = last_baka_user(&req).to_owned();
+                if user.starts_with("worker input") {
+                    return reply("worker reply");
+                }
+                record.send(req.messages).unwrap();
+                if user.contains("reject request") {
+                    return Some(TurnPlan::http_error(HttpErrorSpec::new(
+                        400,
+                        "invalid_request_error",
+                        "rejected",
+                    )));
+                }
+                if user.contains("cancel request") {
+                    return Some(TurnPlan::stall());
+                }
+                if user.contains("hold request") {
+                    script.pause().await;
+                    return tool_call(format!("sleep-{n}"), SLEEP, json!({"reply": {
+                        "messageId": "release",
+                        "messages": [{"text":"Release?", "choices":{
+                            "id":"publish", "prompt":"Ready?", "options":[{"id":"yes","label":"Yes"}]
+                        }}]
+                    }}));
+                }
+                tool_call(format!("sleep-{n}"), SLEEP, json!({}))
+            }
+        })
+        .await;
+        let fx = Boundary::open(mock, true).await;
+        let baka = open_baka_on(&fx).await;
+        let worker = fx.create_session_with_tools("ordinary", &[]).await;
+        let mut history = Vec::new();
+        let mut check = async |sent: &Value,
+                               text: &str,
+                               update: Option<&str>,
+                               choices: Option<&[BakaOpenChoice]>| {
+            let messages =
+                tokio::time::timeout(std::time::Duration::from_secs(15), requests.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            let run = fx.owner.latest_session_run(&baka).await.unwrap().unwrap();
+            let RunInput::Message {
+                content,
+                source_messages,
+                ..
+            } = fx
+                .owner
+                .run_content(run.run, &run.spec.input)
+                .await
+                .unwrap()
+            else {
+                panic!("expected message input");
+            };
+            let id = sent["messageId"].as_str().unwrap();
+            assert_eq!(
+                run.spec.trigger,
+                Trigger::Message {
+                    message_id: id.into()
+                }
+            );
+            assert_eq!(content.text, text);
+            assert_eq!(source_messages.len(), 1);
+            assert_eq!(source_messages[0].unprepared_content.text, text);
+            let source = &source_messages[0].message;
+            assert_eq!(source.message_id, id);
+            assert_eq!(source.content, content);
+            assert_eq!(source.origin, None);
+
+            if text == "after compaction" {
+                assert!(
+                    messages
+                        .iter()
+                        .any(|m| m.text.contains("Release discussion summarized."))
+                );
+                history.clear();
+            }
+            let start = history.len();
+            history.push(format!("[userMessageId: {id}]\n{text}"));
+            if update.is_some() || choices.is_some() {
+                let reference = run.spec.work_facts_delta.as_ref().expect("admitted facts");
+                let delta: DeliveredMessage =
+                    fx.owner.run_content(run.run, reference).await.unwrap();
+                delta.validate().unwrap();
+                assert_ne!(delta.message_id, id);
+                assert_eq!(delta.origin, Some(MessageOrigin::WorkFactsDelta {}));
+                let mut lines = delta.content.text.split('\n');
+                if let Some(expected) = update {
+                    assert_eq!(lines.next(), Some("<work_facts_delta>"));
+                    let facts: Vec<Value> = serde_json::from_str(lines.next().unwrap()).unwrap();
+                    assert_eq!(lines.next(), Some("</work_facts_delta>"));
+                    assert_eq!(facts.len(), 1);
+                    assert_eq!(facts[0]["rootId"], fx.root.root_id());
+                    assert_eq!(facts[0]["sessionId"], worker);
+                    assert_eq!(facts[0]["user"], expected);
+                    assert_eq!(facts[0]["summary"], "worker reply");
+                }
+                if let Some(expected) = choices {
+                    assert_eq!(lines.next(), Some("<open_choices>"));
+                    let cards: Value = serde_json::from_str(lines.next().unwrap()).unwrap();
+                    assert_eq!(cards, json!(expected));
+                    assert_eq!(lines.next(), Some("</open_choices>"));
+                    if text == "next" {
+                        let receipt = messages
+                            .iter()
+                            .rev()
+                            .find(|m| m.role == NormalizedRole::Tool)
+                            .expect("sleep receipt in history");
+                        super::settings_test_support::assert_choice_receipt(
+                            &receipt.text,
+                            "publish",
+                            expected[0].sequence,
+                        );
+                    }
+                }
+                assert_eq!(lines.next(), None);
+                history.push(format!(
+                    "{}{{\"kind\":\"work_facts_delta\"}}]\n{}",
+                    MessageOrigin::prompt_header_prefix(run.spec.language),
+                    delta.content.text
+                ));
+            } else {
+                assert_eq!(run.spec.work_facts_delta, None);
+            }
+            let mut tail = messages.iter().rev();
+            for expected in history[start..].iter().rev() {
+                assert_eq!(&tail.next().unwrap().text, expected);
+            }
+            let actual: Vec<_> = messages
+                .iter()
+                .filter(|m| m.role == NormalizedRole::User)
+                .map(|m| m.text.as_str())
+                .filter(|s| {
+                    s.starts_with("[userMessageId: ")
+                        || s.contains("<work_facts_delta>")
+                        || s.contains("<open_choices>")
+                })
+                .collect();
+            assert_eq!(actual, history);
+        };
+        fx.mutate(
+            "changeBakaWorkItem",
+            json!({"kind":"adopt","sessionId":worker,"mode":"direct"}),
+        )
+        .await;
+        let sent = fx.send(&worker, json!("worker input A")).await;
+        fx.wait_done(&worker, &sent).await;
+        let rejected = send_baka(&fx, &baka, "reject request").await;
+        check(&rejected, "reject request", Some("worker input A"), None).await;
+        fx.wait_idle(&baka).await;
+        assert_eq!(
+            fx.query("observe", json!({"sessionId":baka})).await["session"]["lastRunTerminal"],
+            "failed"
+        );
+        let sent = fx.send(&worker, json!("worker input B")).await;
+        fx.wait_done(&worker, &sent).await;
+        let cancelled = send_baka(&fx, &baka, "cancel request").await;
+        check(&cancelled, "cancel request", Some("worker input B"), None).await;
+        let observed = fx.query("observe", json!({"sessionId":baka})).await;
+        let stopped = fx
+            .mutate(
+                "stop",
+                json!({"sessionId":baka,"runId":observed["latestRunId"]}),
+            )
+            .await;
+        assert_eq!(stopped["requested"], true);
+        fx.wait_idle(&baka).await;
+        assert_eq!(
+            fx.query("observe", json!({"sessionId":baka})).await["session"]["lastRunTerminal"],
+            "cancelled"
+        );
+        let sent = send_baka(&fx, &baka, "hold request").await;
+        tokio::time::timeout(std::time::Duration::from_secs(15), started)
+            .await
+            .unwrap()
+            .unwrap();
+        check(&sent, "hold request", None, None).await;
+        let during = fx.send(&worker, json!("worker input C")).await;
+        fx.wait_done(&worker, &during).await;
+        release.send(()).unwrap();
+        fx.wait_done(&baka, &sent).await;
+        let choices = fx.owner.baka.read_open_choices(&baka).await.unwrap();
+        assert_eq!(choices.len(), 1);
+        assert_eq!(choices[0].choices.id, "publish");
+        assert_eq!(choices[0].choices.prompt, "Ready?");
+        let sequence = choices[0].sequence;
+        let next = send_baka(&fx, &baka, "next").await;
+        fx.wait_done(&baka, &next).await;
+        check(&next, "next", Some("worker input C"), Some(&choices)).await;
+        let unchanged = send_baka(&fx, &baka, "still open").await;
+        fx.wait_done(&baka, &unchanged).await;
+        check(&unchanged, "still open", None, None).await;
+
+        let compacted = fx
+            .mutate(
+                "compact",
+                json!({
+                    "sessionId": baka,
+                    "model": {"connectionId": fx.connection_id, "modelId": MODEL},
+                    "thinkingLevel": null,
+                    "prompt": "COMPACT_CHOICE_HISTORY"
+                }),
+            )
+            .await;
+        assert_eq!(compacted["kind"], "started", "{compacted}");
+        fx.wait_idle(&baka).await;
+        let after = send_baka(&fx, &baka, "after compaction").await;
+        fx.wait_done(&baka, &after).await;
+        check(&after, "after compaction", None, Some(&choices)).await;
+        let resumed = send_baka(&fx, &baka, "still waiting").await;
+        fx.wait_done(&baka, &resumed).await;
+        check(&resumed, "still waiting", None, None).await;
+        fx.mutate(
+            "dismissBakaChoice",
+            json!({"sessionId":baka,"sequence":sequence,"choiceId":"publish"}),
+        )
+        .await;
+        let caught_up = send_baka(&fx, &baka, "caught up").await;
+        fx.wait_done(&baka, &caught_up).await;
+        check(&caught_up, "caught up", None, Some(&[])).await;
+        let empty = send_baka(&fx, &baka, "still closed").await;
+        fx.wait_done(&baka, &empty).await;
+        check(&empty, "still closed", None, None).await;
+        assert!(requests.try_recv().is_err());
+        fx.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn direct_worker_attention_stays_in_needs_you_without_waking_baka() {
+        use super::settings_test_support::{
+            Boundary, Script, last_tool, mock_ai, reply, tool_call,
+        };
+        use maka_mock_ai::{HttpErrorSpec, TurnPlan};
+        use serde_json::json;
+
+        for (state, on_complete) in [
+            ("failed", None),
+            ("failed", Some("none")),
+            ("waiting", None),
+            ("waiting", Some("none")),
+        ] {
+            let (script, started, release) = Script::new();
+            let mock = mock_ai(script, move |script, req, n| async move {
+                if !req.tools.iter().any(|tool| tool.name == SLEEP) {
+                    if last_tool(&req).is_some() {
+                        return reply("done");
+                    }
+                    script.pause().await;
+                    if state == "waiting" {
+                        return tool_call("read".into(), "NeedsApproval", json!({}));
+                    }
+                    return Some(TurnPlan::http_error(HttpErrorSpec::new(
+                        400,
+                        "invalid_request_error",
+                        "rejected",
+                    )));
+                }
+                match n {
+                    0 => tool_call(
+                        "create".into(),
+                        "SessionCreate",
+                        json!({"title":"Review","workMode":"direct","tools":["NeedsApproval"]}),
+                    ),
+                    1 => {
+                        let created: Value =
+                            serde_json::from_str(last_tool(&req).unwrap()).unwrap();
+                        assert_eq!(created["kind"], "created", "{created}");
+                        let mut input = json!({
+                            "sessionId":created["session"]["id"],
+                            "message":"Review the release notes"
+                        });
+                        if let Some(mode) = on_complete {
+                            input["onComplete"] = json!(mode);
+                        }
+                        tool_call("send".into(), "SessionSend", input)
+                    }
+                    _ => tool_call(format!("sleep-{n}"), SLEEP, json!({})),
+                }
+            })
+            .await;
+            let fx = Boundary::open_baka_with_decisions_and_scheduled_tasks(mock, None).await;
+            let baka = open_baka_on(&fx).await;
+            tokio::time::timeout(std::time::Duration::from_secs(15), async {
+                let sent = send_baka(&fx, &baka, "hand off the review").await;
+                fx.wait_done(&baka, &sent).await;
+                started.await.unwrap();
+                let snapshot = fx.query("bakaWorkItems", json!({})).await;
+                let task = &snapshot["items"][0];
+                let worker = task["members"][0]["sessionId"].as_str().unwrap();
+                let root = &fx.owner.data_source.state_domain;
+                assert_eq!(task["id"], format!("maka://root/{root}/session/{worker}"));
+                let caller = json!({"sessionId":baka});
+                let before = fx.query("queue", caller.clone()).await;
+                let initial = fx.query("observe", caller.clone()).await;
+                release.send(()).unwrap();
+                let approval = if state == "waiting" {
+                    Some(fx.pending_request(worker, "service_approval").await)
+                } else {
+                    fx.wait_idle(worker).await;
+                    None
+                };
+                fx.owner
+                    .run_completion_delivery_pass()
+                    .await
+                    .unwrap()
+                    .unwrap();
+                fx.owner.run_baka_wake_pass().await.unwrap().unwrap();
+                let items = fx.query("bakaWorkItems", json!({})).await;
+                let item = &items["items"][0];
+                assert_eq!(item["mode"], "direct");
+                assert_eq!(item["bucket"], "needs_you", "{item}");
+                assert_eq!(item["members"][0]["sessionId"], worker);
+                assert_eq!(item["members"][0][state], true, "{item}");
+                assert_eq!(
+                    fx.query("queue", caller.clone()).await,
+                    before,
+                    "{state}, onComplete={on_complete:?}"
+                );
+                assert_eq!(
+                    fx.query("observe", caller).await["latestRunId"],
+                    initial["latestRunId"]
+                );
+                if let Some(request) = approval {
+                    fx.respond(worker, &request, "deny").await;
+                    fx.wait_idle(worker).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("direct worker {state}, onComplete={on_complete:?}"));
+            fx.shutdown().await;
+        }
+    }
+
+    async fn notify_caller_fixture(
+        script: Arc<super::settings_test_support::Script>,
+    ) -> super::settings_test_support::Boundary {
+        use super::settings_test_support::{Boundary, mock_ai, reply, tool_call};
+        use serde_json::json;
+        let mock = mock_ai(script, |script, req, n| async move {
+            if !req.tools.iter().any(|tool| tool.name == SLEEP) {
+                script.pause().await;
+                return reply("finished delegated work");
+            }
+            if let Some(id) = script.target.lock().await.take() {
+                return tool_call(
+                    format!("send-{n}"),
+                    "SessionSend",
+                    json!({"sessionId":id,"message":"check stock"}),
+                );
+            }
+            tool_call(format!("sleep-{n}"), SLEEP, json!({}))
+        })
+        .await;
+        Boundary::open(mock, true).await
+    }
+
+    #[tokio::test]
+    async fn work_items_detach_before_worker_finishes_only_suppresses_the_managed_send() {
+        use super::settings_test_support::Script;
+        use crate::owner::completions::finished_run_identity;
+        use maka_agent_state::queue::RequestId;
+        use serde_json::json;
+
+        let (script, started, release) = Script::new();
+        let fx = notify_caller_fixture(script.clone()).await;
+        let baka = open_baka_on(&fx).await;
+        let worker = fx.create_session_with_tools("inventory", &[]).await;
+        let ordinary = fx.create_session_with_tools("ordinary", &[]).await;
+        let gate = fx.owner.producer_gate.lock().await;
+        let dispatch = async |target: &str| {
+            *script.target.lock().await = Some(target.into());
+            let sent = send_baka(&fx, &baka, "delegate").await;
+            fx.wait_done(&baka, &sent).await;
+            let registrations = fx
+                .owner
+                .store
+                .message_completions_for_recipient(&fx.owner.prefix, target, &baka, None)
+                .await
+                .unwrap();
+            assert_eq!(registrations.entries.len(), 1, "{:?}", script.all().await);
+            json!({"messageId":registrations.entries[0].message_id})
+        };
+        let queue = fx.owner.durable.queue();
+        let receipt = async |target: &str| {
+            let run = fx
+                .owner
+                .durable
+                .latest_run(target.to_owned())
+                .await
+                .unwrap()
+                .unwrap();
+            RequestId(finished_run_identity(target, run))
+        };
+        fx.mutate(
+            "changeBakaWorkItem",
+            json!({"kind":"adopt","sessionId":worker}),
+        )
+        .await;
+        let sent = dispatch(&worker).await;
+        tokio::time::timeout(std::time::Duration::from_secs(15), started)
+            .await
+            .unwrap()
+            .unwrap();
+        fx.mutate(
+            "changeBakaWorkItem",
+            json!({"kind":"detach","sessionId":worker}),
+        )
+        .await;
+        let before = queue.revision(baka.clone()).await.unwrap();
+        release.send(()).unwrap();
+        fx.wait_done(&worker, &sent).await;
+        fx.owner.deliver_completions_at(now()).await.unwrap();
+        assert_eq!(queue.revision(baka.clone()).await.unwrap(), before);
+        assert!(
+            queue
+                .entry(baka.clone(), receipt(&worker).await)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            !fx.owner
+                .store
+                .has_message_completions(&fx.owner.prefix, &worker, &baka)
+                .await
+                .unwrap()
+        );
+
+        for target in [&worker, &ordinary] {
+            let sent = dispatch(target).await;
+            fx.wait_done(target, &sent).await;
+        }
+        fx.owner.deliver_completions_at(now()).await.unwrap();
+        for target in [&worker, &ordinary] {
+            assert!(
+                queue
+                    .entry(baka.clone(), receipt(target).await)
+                    .await
+                    .unwrap()
+                    .is_some()
+            );
+        }
+        drop(gate);
+        fx.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn work_items_direct_suppresses_in_flight_notify_caller() {
+        use super::settings_test_support::Script;
+        use crate::owner::completions::{BEFORE_COMPLETION_ENQUEUE, finished_run_identity};
+        use maka_agent_state::queue::RequestId;
+        use serde_json::json;
+
+        let script = Arc::new(Script::default());
+        let fx = notify_caller_fixture(script.clone()).await;
+        let baka = open_baka_on(&fx).await;
+        let worker = fx.create_session_with_tools("inventory", &[]).await;
+        let gate = fx.owner.producer_gate.lock().await;
+        fx.mutate(
+            "changeBakaWorkItem",
+            json!({"kind":"adopt","sessionId":worker}),
+        )
+        .await;
+        *script.target.lock().await = Some(worker.clone());
+        let sent = send_baka(&fx, &baka, "delegate").await;
+        fx.wait_done(&baka, &sent).await;
+        let subscriptions = fx
+            .owner
+            .store
+            .message_completions_for_recipient(&fx.owner.prefix, &worker, &baka, None)
+            .await
+            .unwrap();
+        assert_eq!(subscriptions.entries.len(), 1, "{:?}", script.all().await);
+        fx.wait_done(
+            &worker,
+            &json!({"messageId":subscriptions.entries[0].message_id}),
+        )
+        .await;
+        let run = fx
+            .owner
+            .durable
+            .latest_run(worker.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        let queue = fx.owner.durable.queue();
+        let before = queue.revision(baka.clone()).await.unwrap();
+        let (pause, started, release) = Script::new();
+        let delivery =
+            BEFORE_COMPLETION_ENQUEUE.scope(pause, fx.owner.deliver_completions_at(now()));
+        let switch = async {
+            tokio::time::timeout(std::time::Duration::from_secs(15), started)
+                .await
+                .unwrap()
+                .unwrap();
+            fx.mutate(
+                "changeBakaWorkItem",
+                json!({"kind":"set_mode","id":worker,"mode":"direct"}),
+            )
+            .await;
+            release.send(()).unwrap();
+        };
+        let (delivered, ()) = tokio::join!(delivery, switch);
+        delivered.unwrap();
+        assert_eq!(queue.revision(baka.clone()).await.unwrap(), before);
+        assert!(
+            queue
+                .entry(baka.clone(), RequestId(finished_run_identity(&worker, run)))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            !fx.owner
+                .store
+                .has_message_completions(&fx.owner.prefix, &worker, &baka)
+                .await
+                .unwrap()
+        );
+        drop(gate);
+        fx.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn work_items_only_report_the_worker_readopted_in_flight() {
+        use super::settings_test_support::{Boundary, Script, mock_ai, reply, tool_call};
+        use serde_json::json;
+
+        let (script, started, release) = Script::new();
+        let mock = mock_ai(script.clone(), |script, req, n| async move {
+            if !req.tools.iter().any(|tool| tool.name == SLEEP) {
+                return reply("done");
+            }
+            script
+                .outputs
+                .lock()
+                .await
+                .push(req.messages.last().unwrap().text.clone());
+            script.pause().await;
+            tool_call(format!("sleep-{n}"), SLEEP, json!({}))
+        })
+        .await;
+        let fx = Boundary::open(mock, true).await;
+        let baka = open_baka_on(&fx).await;
+        let a = fx.create_session_with_tools("first", &[]).await;
+        let b = fx.create_session_with_tools("second", &[]).await;
+        let change = "changeBakaWorkItem";
+        for (worker, text) in [(&a, "alpha facts"), (&b, "beta facts")] {
+            fx.mutate(
+                change,
+                json!({"kind":"adopt","sessionId":worker,"mode":"direct"}),
+            )
+            .await;
+            let sent = fx.send(worker, json!(text)).await;
+            fx.wait_done(worker, &sent).await;
+        }
+        let sent = send_baka(&fx, &baka, "both workers").await;
+        tokio::time::timeout(std::time::Duration::from_secs(15), started)
+            .await
+            .unwrap()
+            .unwrap();
+        fx.mutate(change, json!({"kind":"detach","sessionId":b}))
+            .await;
+        let during = fx.send(&b, json!("detached input")).await;
+        fx.wait_done(&b, &during).await;
+        fx.mutate(
+            change,
+            json!({"kind":"adopt","sessionId":b,"mode":"direct"}),
+        )
+        .await;
+        release.send(()).unwrap();
+        fx.wait_done(&baka, &sent).await;
+        let check = send_baka(&fx, &baka, "after handoff").await;
+        fx.wait_done(&baka, &check).await;
+        let notes = script.all().await;
+        assert_eq!(notes.len(), 2, "{notes:?}");
+        assert!(
+            notes[0].contains("alpha facts") && notes[0].contains("beta facts"),
+            "{notes:?}"
+        );
+        assert!(
+            notes[1].contains("<work_facts_delta>") && notes[1].contains(&b),
+            "{notes:?}"
+        );
+        assert!(
+            !notes[1].contains(&a)
+                && !notes[1].contains("alpha facts")
+                && !notes[1].contains("beta facts")
+                && !notes[1].contains("detached input"),
+            "{notes:?}"
+        );
+        fx.shutdown().await;
+    }
+
+    async fn continue_report(
+        fx: &super::settings_test_support::Boundary,
+        baka: &str,
+        source: maka_agent_state::fold::RunView,
+    ) {
+        use super::settings_test_support::MODEL;
+        use serde_json::json;
+        fx.owner.run_baka_wake_pass().await.unwrap();
+        let tasks = fx.owner.baka_work_items().await.unwrap();
+        assert_eq!(tasks.items[0].bucket, WorkBucket::InProgress);
+        assert!(!tasks.items[0].members[0].archived);
+        let worker = &tasks.items[0].members[0].session_id;
+        let original_run = fx.owner.durable.latest_run(worker.clone()).await.unwrap();
+        let continued = fx.mutate(
+            "continueRun",
+            json!({
+                "sessionId": baka,
+                "sourceRunId": source.run,
+                "sourceHighWater": source.revision,
+                "model": {"connectionId": fx.connection_id, "modelId": MODEL, "serviceTier": null},
+                "thinkingLevel": null
+            }),
+        ).await;
+        assert_eq!(continued["kind"], "started", "{continued}");
+        fx.wait_idle(baka).await;
+        let recipient = fx.owner.latest_session_run(baka).await.unwrap().unwrap();
+        assert_eq!(
+            recipient.terminal,
+            Some(maka_agent_facts::durable::Terminal::Completed)
+        );
+        assert_eq!(
+            original_run,
+            fx.owner.durable.latest_run(worker.clone()).await.unwrap()
+        );
+        fx.owner.run_baka_wake_pass().await.unwrap();
+        let tasks = fx.owner.baka_work_items().await.unwrap();
+        assert_eq!(tasks.items[0].bucket, WorkBucket::Done);
+        assert!(!tasks.items[0].members[0].archived);
+        let observed = fx.query("observe", json!({"sessionId": worker})).await;
+        assert_eq!(observed["session"]["archived"], false);
+        assert_eq!(observed["session"]["hasUnread"], false);
+    }
+
+    #[tokio::test]
+    async fn continuing_failed_report_processing_settles_its_worker() {
+        use super::settings_test_support::{
+            Boundary, Script, last_baka_user, mock_ai, reply, tool_call,
+        };
+        use maka_mock_ai::{HttpErrorSpec, TurnPlan};
+        use serde_json::json;
+        let (script, receiving, fail) = Script::new();
+        let mock = mock_ai(script, |script, req, n| async move {
+            if !req.tools.iter().any(|tool| tool.name == SLEEP) {
+                return reply("worker finished");
+            }
+            if n == 0 {
+                return tool_call("spawn".into(), "SessionCreate", json!({"title":"Release"}));
+            }
+            if last_baka_user(&req).contains(r#""kind":"baka_worker""#)
+                && script
+                    .target
+                    .lock()
+                    .await
+                    .replace("received".into())
+                    .is_none()
+            {
+                script.pause().await;
+                return Some(TurnPlan::http_error(HttpErrorSpec::new(
+                    400,
+                    "invalid_request_error",
+                    "report processing failed",
+                )));
+            }
+            tool_call(format!("sleep-{n}"), SLEEP, json!({}))
+        })
+        .await;
+        let fx = Boundary::open(mock, true).await;
+        fx.owner.stop_baka_wake().await;
+        let baka = open_baka_on(&fx).await;
+        tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            let sent = send_baka(&fx, &baka, "prepare release").await;
+            fx.wait_done(&baka, &sent).await;
+            let tasks = fx.owner.baka_work_items().await.unwrap();
+            let worker = &tasks.items[0].members[0].session_id;
+            let sent = fx.send(worker, json!("release")).await;
+            fx.wait_done(worker, &sent).await;
+            fx.wait_idle(worker).await;
+            fx.owner.run_baka_wake_pass().await.unwrap();
+            receiving.await.unwrap();
+            fail.send(()).unwrap();
+            fx.wait_idle(&baka).await;
+            let source = fx.owner.latest_session_run(&baka).await.unwrap().unwrap();
+            assert_eq!(
+                source.terminal,
+                Some(maka_agent_facts::durable::Terminal::Failed)
+            );
+            continue_report(&fx, &baka, source).await;
+        })
+        .await
+        .unwrap();
+        fx.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn reading_worker_tail_keeps_the_worker_available_for_same_turn_followup() {
+        read_worker_tail(false).await;
+    }
+
+    #[tokio::test]
+    async fn cancelling_after_reading_worker_tail_keeps_the_report_pending() {
+        read_worker_tail(true).await;
+    }
+
+    async fn read_worker_tail(cancel: bool) {
+        use super::settings_test_support::{
+            Boundary, Script, last_tool, mock_ai, reply, tool_call,
+        };
+        use maka_agent_state::queue::MessageResolution;
+        use serde_json::json;
+        let (script, after_read, followup) = Script::new();
+        let (worker_ready, waiting, read) = Script::new();
+        let mock = mock_ai(script.clone(), move |script, req, n| {
+            let worker_ready = worker_ready.clone();
+            async move {
+                if !req.tools.iter().any(|tool| tool.name == SLEEP) {
+                    return reply("stage complete");
+                }
+                let Some(last) = req.messages.last().and_then(|m| m.tool_call_id.as_deref()) else {
+                    if n != 0 {
+                        return tool_call(format!("sleep-{n}"), SLEEP, json!({}));
+                    }
+                    return tool_call("spawn".into(), "SessionCreate", json!({"title":"Release"}));
+                };
+                match last {
+                    "spawn" => {
+                        let created: Value = serde_json::from_str(last_tool(&req).unwrap()).unwrap();
+                        let id = created["session"]["id"].as_str().unwrap().to_owned();
+                        *script.target.lock().await = Some(id.clone());
+                        tool_call("first".into(), "SessionSend", json!({"sessionId":id,"message":"stage one"}))
+                    }
+                    "first" => {
+                        assert!(last_tool(&req).unwrap().contains("registered"));
+                        worker_ready.pause().await;
+                        tool_call("read".into(), "SessionRead", json!({"sessionId":script.target.lock().await.clone()}))
+                    }
+                    "read" => {
+                        assert!(last_tool(&req).unwrap().contains("stage complete"), "{:?}",last_tool(&req));
+                        script.pause().await;
+                        if cancel {
+                            return tool_call(format!("sleep-{n}"), SLEEP, json!({}));
+                        }
+                        tool_call("second".into(), "SessionSend", json!({"sessionId":script.target.lock().await.clone(),"message":"stage two"}))
+                    }
+                    _ => tool_call(format!("sleep-{n}"), SLEEP, json!({})),
+                }
+            }
+        }).await;
+        let fx = Boundary::open(mock, true).await;
+        fx.owner.stop_baka_wake().await;
+        let baka = open_baka_on(&fx).await;
+        tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            let sent = send_baka(&fx, &baka, "release").await;
+            waiting.await.unwrap();
+            let worker = script.target.lock().await.clone().unwrap();
+            fx.wait_idle(&worker).await;
+            read.send(()).unwrap();
+            after_read.await.unwrap();
+            let run = fx
+                .owner
+                .durable
+                .latest_run(worker.clone())
+                .await
+                .unwrap()
+                .unwrap();
+            let identity = maka_agent_facts::message::finished_run_identity(&worker, run);
+            assert_eq!(
+                fx.owner
+                    .durable
+                    .queue()
+                    .resolve_message(baka.clone(), format!("m_{identity}"))
+                    .await
+                    .unwrap(),
+                MessageResolution::Cancelled
+            );
+            fx.owner.run_baka_wake_pass().await.unwrap();
+            let task = fx.query("bakaWorkItems", json!({})).await;
+            assert_eq!(task["items"][0]["bucket"], "in_progress");
+            assert_eq!(task["items"][0]["members"][0]["archived"], false);
+            if cancel {
+                let observed = fx.query("observe", json!({"sessionId":baka})).await;
+                let stopped = fx
+                    .mutate(
+                        "stop",
+                        json!({"sessionId":baka,"runId":observed["latestRunId"]}),
+                    )
+                    .await;
+                assert_eq!(stopped["requested"], true);
+                let _ = followup.send(());
+                fx.wait_idle(&baka).await;
+                let source = fx.owner.latest_session_run(&baka).await.unwrap().unwrap();
+                assert_eq!(
+                    source.terminal,
+                    Some(maka_agent_facts::durable::Terminal::Cancelled)
+                );
+                let unrelated = send_baka(&fx, &baka, "new topic").await;
+                fx.wait_done(&baka, &unrelated).await;
+                fx.owner
+                    .durable
+                    .queue()
+                    .rebuild(baka.clone())
+                    .await
+                    .unwrap();
+                continue_report(&fx, &baka, source).await;
+                return;
+            }
+            followup.send(()).unwrap();
+            fx.wait_done(&baka, &sent).await;
+            fx.wait_idle(&worker).await;
+            let history = fx
+                .query(
+                    "history",
+                    json!({"sessionId":worker,"position":{"kind":"tail"}}),
+                )
+                .await;
+            assert!(
+                history["chunks"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|r| r["role"] == "user"
+                        && r["text"].as_str().is_some_and(|t| t.contains("stage two"))),
+                "{history}"
+            );
+        })
+        .await
+        .unwrap();
+        fx.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn stopped_worker_with_held_input_does_not_block_another_workers_wake() {
+        use super::settings_test_support::{
+            Boundary, Script, last_baka_user, last_tool, mock_ai, reply, tool_call,
+        };
+        use serde_json::json;
+        let (script, running, release) = Script::new();
+        let mock = mock_ai(script.clone(), |script, req, n| async move {
+            let user = last_baka_user(&req);
+            if !req.tools.iter().any(|tool| tool.name == SLEEP) {
+                if user.contains("hold this worker") {
+                    script.pause().await;
+                }
+                return reply("finished");
+            }
+            if last_tool(&req).is_none() {
+                if user.contains("create worker") {
+                    return tool_call(format!("create-{n}"),"SessionCreate",json!({"title":"Release"}));
+                }
+                if user.contains("queue more") {
+                    return tool_call(format!("enqueue-{n}"),"SessionSend",json!({"sessionId":script.target.lock().await.clone(),"message":"later","delivery":"queue","onComplete":"none"}));
+                }
+            }
+            if user.contains(r#""kind":"baka_worker""#) {
+                script.outputs.lock().await.push(user.to_owned());
+            }
+            tool_call(format!("sleep-{n}"),SLEEP,json!({}))
+        }).await;
+        let fx = Boundary::open(mock, true).await;
+        fx.owner.stop_baka_wake().await;
+        let baka = open_baka_on(&fx).await;
+        tokio::time::timeout(std::time::Duration::from_secs(25), async {
+            for _ in 0..2 {
+                let sent = send_baka(&fx, &baka, "create worker").await;
+                fx.wait_done(&baka, &sent).await;
+            }
+            let mut workers: Vec<_> = fx
+                .owner
+                .baka_work_items()
+                .await
+                .unwrap()
+                .items
+                .into_iter()
+                .map(|i| i.members[0].session_id.clone())
+                .collect();
+            workers.sort();
+            let held = &workers[0];
+            let other = &workers[1];
+            *script.target.lock().await = Some(held.clone());
+            fx.send(held, json!("hold this worker")).await;
+            running.await.unwrap();
+            let queued = send_baka(&fx, &baka, "queue more").await;
+            fx.wait_done(&baka, &queued).await;
+            let observed = fx.query("observe", json!({"sessionId":held})).await;
+            let stopped = fx
+                .mutate(
+                    "stop",
+                    json!({"sessionId":held, "runId":observed["latestRunId"]}),
+                )
+                .await;
+            assert_eq!(stopped["requested"], true);
+            let _ = release.send(());
+
+            while fx.query("observe", json!({"sessionId":held})).await["run"] != Value::Null {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            let queue = fx.query("queue", json!({"sessionId":held})).await;
+            assert_eq!(queue["entries"][0]["kind"], "held", "{queue}");
+            script.outputs.lock().await.clear();
+            fx.owner.run_baka_wake_pass().await.unwrap();
+            script.wait_for(held).await;
+            fx.wait_idle(&baka).await;
+            let sent = fx.send(other, json!("finish other worker")).await;
+            fx.wait_done(other, &sent).await;
+            fx.wait_idle(other).await;
+            fx.owner.run_baka_wake_pass().await.unwrap();
+            script.wait_for(other).await;
+            fx.wait_idle(&baka).await;
+            fx.owner.run_baka_wake_pass().await.unwrap();
+            let tasks = fx.owner.baka_work_items().await.unwrap();
+            let item = |id: &str| {
+                tasks
+                    .items
+                    .iter()
+                    .find(|i| i.members[0].session_id == id)
+                    .unwrap()
+            };
+            assert!(!item(held).members[0].archived);
+            assert_eq!(item(held).bucket, WorkBucket::Done);
+            assert!(!item(other).members[0].archived);
+            assert_eq!(item(other).bucket, WorkBucket::Done);
+            assert_eq!(
+                fx.query("observe", json!({"sessionId":other})).await["session"]["hasUnread"],
+                false
+            );
+        })
+        .await
+        .unwrap();
+        fx.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn work_items_group_workers_and_settle_native_members_without_archiving() {
+        use super::settings_test_support::{Boundary, Script, mock_ai, reply, tool_call};
+        use serde_json::json;
+        use std::collections::BTreeSet;
+        let script = Arc::new(Script::default());
+        let mock = mock_ai(script.clone(), |script,req,n| async move {
+            if !req.tools.iter().any(|tool| tool.name == SLEEP) {
+                return reply("done");
+            }
+            if let Some(input) = script.target.lock().await.take() {
+                return tool_call(format!("group-{n}"),GROUP_WORK,serde_json::from_str(&input).unwrap());
+            }
+            match n {
+                0 | 1 => tool_call(format!("spawn-{n}"), "SessionCreate", json!({"title":format!("native-{n}")})),
+                2 => tool_call("propose".into(), GROUP_WORK, json!({"title":"release"})),
+                3 => tool_call("decide".into(), SEND_USER, json!({
+                    "messageId":"release-question",
+                    "messages":[{"text":"Release now?", "choices":{
+                        "id":"publish", "prompt":"Ready?", "options":[{"id":"yes","label":"Yes"}]
+                    }}]
+                })),
+                _ => tool_call(format!("sleep-{n}"), SLEEP, json!({})),
+            }
+        }).await;
+        let fx = Boundary::open(mock, true).await;
+        let baka = open_baka_on(&fx).await;
+        let sent = send_baka(&fx, &baka, "prepare release").await;
+        fx.wait_done(&baka, &sent).await;
+        let read = "bakaWorkItems";
+        let change = "changeBakaWorkItem";
+        let snapshot = fx.query(read, json!({})).await;
+        let items = snapshot["items"].as_array().unwrap();
+        assert_eq!(items.len(), 3, "{snapshot}");
+        let workers: Vec<_> = items
+            .iter()
+            .filter(|i| i["members"].as_array().unwrap().len() == 1)
+            .map(|i| {
+                let member = &i["members"][0];
+                let root = fx.root.root_id();
+                let session = member["sessionId"].as_str().unwrap();
+                assert_eq!(member["rootId"], root);
+                assert_eq!(i["id"], format!("maka://root/{root}/session/{session}"));
+                assert_eq!(member["adopted"], false);
+                assert_eq!(i["bucket"], "in_progress");
+                member["sessionId"].clone()
+            })
+            .collect();
+        assert_eq!(workers.len(), 2);
+        let proposal = items.iter().find(|i| i["title"] == "release").unwrap();
+        assert_eq!(proposal["bucket"], "needs_you");
+        assert_eq!(proposal["statusOverride"], "proposed");
+        let id = &proposal["id"];
+        let user = fx.create_session_with_tools("ordinary", &[]).await;
+        fx.mutate(change, json!({"kind":"adopt","sessionId":user}))
+            .await;
+        let adopted = fx.owner.baka_work_items().await.unwrap();
+        assert!(adopted.items.iter().any(|item| {
+            item.bucket == WorkBucket::Done
+                && item
+                    .members
+                    .iter()
+                    .any(|m| m.session_id == user && m.adopted)
+        }));
+        let mut members = workers.clone();
+        members.push(json!(user));
+        *script.target.lock().await = Some(
+            json!({"id":id,"title":"release","memberSessionIds":members,"blocked":true})
+                .to_string(),
+        );
+        let sent = send_baka(&fx, &baka, "group").await;
+        fx.wait_done(&baka, &sent).await;
+        let history = fx
+            .query(
+                "history",
+                json!({"sessionId":baka,"position":{"kind":"tail"}}),
+            )
+            .await;
+        let call = history["chunks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .rev()
+            .map(|row| &row["tool"]["call"])
+            .find(|call| call["name"] == "GroupWork")
+            .unwrap();
+        assert_eq!(call["presentation"], "maka.agent.Builtin@1/GroupWork");
+        let language = Language::system();
+        assert_eq!(
+            call["title"]["fallback"],
+            maka_agent_facts::i18n::tool_title::with_target(
+                language,
+                maka_agent_facts::i18n::tool_title::update_task(language),
+                "release (3)"
+            )
+        );
+        let grouped = fx.query(read, json!({})).await;
+        assert_eq!(grouped["items"].as_array().unwrap().len(), 1);
+        assert_eq!(grouped["items"][0]["members"].as_array().unwrap().len(), 3);
+        assert_eq!(grouped["items"][0]["bucket"], "needs_you");
+        fx.mutate(
+            change,
+            json!({"kind":"mute_needs_you","id":id,"muted":true}),
+        )
+        .await;
+        assert_eq!(
+            fx.query(read, json!({})).await["items"][0]["bucket"],
+            "in_progress"
+        );
+        fx.mutate(
+            change,
+            json!({"kind":"mute_needs_you","id":id,"muted":false}),
+        )
+        .await;
+        *script.target.lock().await = Some(
+            json!({"id":id,"title":"release","memberSessionIds":members,"choiceIds":["publish"]})
+                .to_string(),
+        );
+        let sent = send_baka(&fx, &baka, "link choices").await;
+        fx.wait_done(&baka, &sent).await;
+        let open = fx.query(read, json!({})).await;
+        assert_eq!(open["items"][0]["bucket"], "needs_you");
+        let choice = &open["items"][0]["openChoices"][0];
+        assert_eq!(choice["choices"]["id"], "publish");
+        fx.mutate(
+            "dismissBakaChoice",
+            json!({"sessionId":baka,"sequence":choice["sequence"],"choiceId":"publish"}),
+        )
+        .await;
+        assert_eq!(
+            fx.query(read, json!({})).await["items"][0]["bucket"],
+            "in_progress"
+        );
+        for member in &members {
+            let session = member.as_str().unwrap();
+            let sent = fx.send(session, json!("finish")).await;
+            fx.wait_done(session, &sent).await;
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let snapshot = fx.query(read, json!({})).await;
+                if snapshot["items"][0]["bucket"] == "done" {
+                    break;
+                }
+                assert_eq!(snapshot["items"][0]["bucket"], "in_progress");
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("Baka consumed the group results");
+        let snapshot = fx.query(read, json!({})).await;
+        let item = &snapshot["items"][0];
+        assert_eq!(item["mode"], "delegated");
+        assert_eq!(item["bucket"], "done");
+        let members = item["members"].as_array().unwrap();
+        for worker in &workers {
+            assert_eq!(
+                members.iter().find(|m| m["sessionId"] == *worker).unwrap()["archived"],
+                false
+            );
+            let observed = fx.query("observe", json!({"sessionId":worker})).await;
+            assert_eq!(observed["session"]["archived"], false);
+            assert_eq!(observed["session"]["hasUnread"], false);
+        }
+        assert_eq!(
+            members.iter().find(|m| m["sessionId"] == user).unwrap()["archived"],
+            false
+        );
+        assert_eq!(
+            fx.query("observe", json!({"sessionId":user})).await["session"]["hasUnread"],
+            true
+        );
+        fx.mutate(change, json!({"kind":"detach","sessionId":user}))
+            .await;
+        let remaining = fx.query(read, json!({})).await;
+        let members = remaining["items"][0]["members"].as_array().unwrap();
+        assert_eq!(members.len(), 2);
+        assert_eq!(
+            members
+                .iter()
+                .map(|m| m["sessionId"].as_str().unwrap())
+                .collect::<BTreeSet<_>>(),
+            workers
+                .iter()
+                .map(|w| w.as_str().unwrap())
+                .collect::<BTreeSet<_>>()
+        );
+        assert_eq!(remaining["items"][0]["bucket"], "done");
+        fx.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn settled_worker_keeps_scheduled_task_running_and_accepts_followup_send() {
+        use super::settings_test_support::{
+            Boundary, Script, last_baka_user, last_tool, last_user, mock_ai, reply, tool_call,
+            tools_after_last_user,
+        };
+        use serde_json::json;
+        use std::time::Duration;
+
+        let script = Arc::new(Script::default());
+        let mock = mock_ai(script.clone(), |script, req, n| async move {
+            if !req.tools.iter().any(|tool| tool.name == SLEEP) {
+                let user = last_user(&req);
+                if user.contains("arm monitor") && tools_after_last_user(&req) == 0 {
+                    return tool_call(
+                        format!("schedule-{n}"),
+                        "ScheduledTask",
+                        json!({
+                            "request": {
+                                "mode": "create",
+                                "title": "PR poll",
+                                "effect": "session",
+                                "delivery": "followup",
+                                "intentBody": "SCHEDULED-CHECK-FIRED",
+                                "maxFires": 1,
+                                "schedule": {
+                                    "kind": "script",
+                                    "everySeconds": 1,
+                                    "source": "const n = (load('state')?.n ?? 0) + 1; return { trigger: n >= 2, dedupeKey: 'tick-' + n, state: { n } };"
+                                }
+                            }
+                        }),
+                    );
+                }
+                if user.contains("arm monitor") {
+                    let output = last_tool(&req).expect("ScheduledTask tool output");
+                    let parsed: Value = serde_json::from_str(output)
+                        .unwrap_or_else(|e| panic!("ScheduledTask output not JSON: {e}: {output}"));
+                    let id = parsed["taskId"]
+                        .as_str()
+                        .unwrap_or_else(|| panic!("ScheduledTask create failed: {output}"));
+                    *script.target.lock().await = Some(id.to_owned());
+                    return reply("monitor armed");
+                }
+                if user.contains("SCHEDULED-CHECK-FIRED") {
+                    return reply("scheduled poll completed");
+                }
+                if user.contains("followup check") {
+                    return reply("followup completed");
+                }
+                return reply("ok");
+            }
+
+            let user = last_baka_user(&req);
+            if last_tool(&req).is_none() {
+                if user.contains("start monitor") {
+                    return tool_call(
+                        format!("spawn-{n}"),
+                        "SessionCreate",
+                        json!({ "title": "PR Monitor" }),
+                    );
+                }
+                if let Some(worker) = user.strip_prefix("dispatch-followup:") {
+                    return tool_call(
+                        format!("send-{n}"),
+                        "SessionSend",
+                        json!({
+                            "sessionId": worker.trim(),
+                            "message": "followup check",
+                            "delivery": "queue"
+                        }),
+                    );
+                }
+            } else if user.contains("dispatch-followup:") {
+                let out = last_tool(&req).unwrap_or("");
+                assert!(
+                    !out.contains("agent_session_configuration_changed")
+                        && !out.contains(r#""kind":"rejected""#),
+                    "SessionSend to settled worker must succeed, got: {out}"
+                );
+            }
+            tool_call(format!("sleep-{n}"), SLEEP, json!({}))
+        })
+        .await;
+
+        let fx =
+            Boundary::open_full(mock, true, "danger_full_access", None, None, true, false).await;
+        let baka = open_baka_on(&fx).await;
+        let spawned = send_baka(&fx, &baka, "start monitor").await;
+        fx.wait_done(&baka, &spawned).await;
+
+        let board = fx.query("bakaWorkItems", json!({})).await;
+        let worker = board["items"][0]["members"][0]["sessionId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let armed = fx.send(&worker, json!("arm monitor")).await;
+        fx.wait_done(&worker, &armed).await;
+        fx.wait_idle(&worker).await;
+
+        tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                let board = fx.query("bakaWorkItems", json!({})).await;
+                if board["items"][0]["bucket"] == "done" {
+                    assert_eq!(board["items"][0]["members"][0]["archived"], false);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("initial worker report settled to done");
+
+        let observed = fx.query("observe", json!({"sessionId": worker})).await;
+        assert_eq!(observed["session"]["archived"], false);
+        assert_eq!(observed["session"]["hasUnread"], false);
+
+        let task_id = script
+            .target
+            .lock()
+            .await
+            .clone()
+            .expect("worker created scheduled task");
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                let got = fx
+                    .query("schedules", json!({"kind": "get", "taskId": task_id}))
+                    .await;
+                let task = &got["detail"]["task"];
+                if task["status"] == "completed" {
+                    assert_eq!(task["fireCount"], 1, "{got}");
+                    assert!(task["lastError"].is_null(), "{got}");
+                    assert_eq!(task["runs"][0]["outcome"], "ok", "{got}");
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("scheduled task kept running after worker settled");
+
+        fx.wait_idle(&worker).await;
+        tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                let board = fx.query("bakaWorkItems", json!({})).await;
+                if board["items"][0]["bucket"] == "done" {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("scheduled worker run settled to done");
+
+        let followup = send_baka(&fx, &baka, &format!("dispatch-followup:{worker}")).await;
+        fx.wait_done(&baka, &followup).await;
+        fx.wait_idle(&worker).await;
+
+        tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                let board = fx.query("bakaWorkItems", json!({})).await;
+                if board["items"][0]["bucket"] == "done"
+                    && fx.query("observe", json!({"sessionId": worker})).await["session"]["hasUnread"]
+                        == false
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("follow-up run settled cleanly");
+
+        let final_obs = fx.query("observe", json!({"sessionId": worker})).await;
+        assert_eq!(final_obs["session"]["archived"], false);
+        assert_eq!(final_obs["session"]["hasUnread"], false);
+        fx.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn commitment_guard_skips_when_decision_model_unconfigured() {
         use super::settings_test_support::{Boundary, Script, mock_ai, tool_call};
         let decisions = FakeDecisionsService::new(false, FakeDecisionReply::Probability(0.99));
@@ -6255,68 +7796,155 @@ mod prompt_tests {
     }
 
     #[tokio::test]
-    async fn send_user_publish_baka_reply_preserves_explicit_worker_session_id_and_leaves_omitted_unattributed()
-     {
-        use super::settings_test_support::{Boundary, Script, last_tool, mock_ai, tool_call};
-        let worker_id_slot = Arc::new(std::sync::Mutex::new(String::new()));
-        let worker_for_mock = worker_id_slot.clone();
+    async fn send_user_persists_direct_handoffs_and_replays_after_detach() {
+        use super::settings_test_support::{Boundary, Script, mock_ai, tool_call};
+        use serde_json::json;
+
         let script = Arc::new(Script::default());
-        let mock = mock_ai(script, move |_script, req, n| {
-            let worker_for_mock = worker_for_mock.clone();
-            async move {
-                match last_tool(&req) {
-                    None => {
-                        let worker_id = worker_for_mock.lock().unwrap().clone();
-                        tool_call(
-                            format!("call-send-mixed-{n}"),
-                            SEND_USER,
-                            serde_json::json!({
-                                "messageId": "m-mixed-attribution",
-                                "messages": [
-                                    {
-                                        "text": "Worker A completed check.",
-                                        "workerSessionId": worker_id
-                                    },
-                                    {
-                                        "text": "Ordinary summary with no worker attribution."
-                                    }
-                                ]
-                            }),
-                        )
-                    }
-                    Some(_) => tool_call(format!("call-sleep-{n}"), SLEEP, serde_json::json!({})),
+        let mock = mock_ai(script.clone(), |script, _, n| async move {
+            match script.target.lock().await.take() {
+                Some(input) => {
+                    let payload: Value = serde_json::from_str(&input).unwrap();
+                    let tool = if payload.get("reply").is_some() {
+                        SLEEP
+                    } else {
+                        SEND_USER
+                    };
+                    tool_call(format!("send-{n}"), tool, payload)
                 }
+                None => tool_call(format!("sleep-{n}"), SLEEP, json!({})),
             }
         })
         .await;
-        let fx = Boundary::open_baka_with_decisions(mock, None).await;
-        let baka_id = open_baka_on(&fx).await;
-        let created = fx
-            .mutate(
-                "create",
-                serde_json::json!({
-                    "workspace": { "kind": "directory", "path": fx.ws_path },
-                    "title": "worker-a",
-                    "labels": [],
-                }),
-            )
+        let fx = Boundary::open(mock, true).await;
+        let baka = open_baka_on(&fx).await;
+        let target = fx.create_session_with_tools("Release", &[]).await;
+        let change = "changeBakaWorkItem";
+        fx.mutate(change, json!({"kind":"adopt","sessionId":target}))
             .await;
-        let worker_id = created["session"]["id"]
-            .as_str()
-            .expect("worker session id")
-            .to_owned();
-        *worker_id_slot.lock().unwrap() = worker_id.clone();
+        let card = json!({"sessionId":target,"title":"Release","summary":"Review the build"});
+        let mut call = json!({"messageId":"transfer","messages":[
+            {"text":"Checks passed","handoff":{"sessionId":target}},
+            {"handoff":card}
+        ]});
+        let send = async |payload: &Value| {
+            *script.target.lock().await = Some(payload.to_string());
+            let sent = send_baka(&fx, &baka, "transfer").await;
+            fx.wait_done(&baka, &sent).await;
+        };
+        send(&call).await;
+        assert_eq!(script.count("direct mode").await, 1);
+        assert_eq!(fx.query("bakaOutbox", json!({})).await["through"], 0);
 
-        let sent = send_baka(&fx, &baka_id, "report worker and summary").await;
-        fx.wait_done(&baka_id, &sent).await;
+        fx.mutate(
+            change,
+            json!({"kind":"set_mode","id":target,"mode":"direct"}),
+        )
+        .await;
+        send(&call).await;
+        let page = fx.query("bakaOutbox", json!({})).await;
+        assert_eq!(page["through"], 2);
+        assert_eq!(page["preview"], "Release");
+        let messages = &page["messages"];
+        assert_eq!(messages[0]["text"], "Checks passed");
+        assert_eq!(messages[0]["handoff"], json!({"sessionId":target}));
+        assert_eq!(messages[1]["text"], "");
+        assert_eq!(messages[1]["handoff"], card);
+        let labels = fx
+            .owner
+            .baka_turn_landmark_labels(&baka, &CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(labels[messages[1]["turnId"].as_str().unwrap()], "Release");
 
-        let msgs = fx.owner.baka.recent_messages(&baka_id, 10).await.unwrap();
-        assert_eq!(msgs.len(), 2);
-        assert_eq!(
-            msgs[0].worker_session_id.as_deref(),
-            Some(worker_id.as_str())
-        );
-        assert_eq!(msgs[1].worker_session_id, None);
+        let root = "a".repeat(64);
+        let uri = format!("maka://root/{root}/session/{target}");
+        let binding = Uuid::new_v4();
+        fx.owner
+            .begin_remote_creation(&baka, &root, binding, WorkMode::Delegated)
+            .await
+            .unwrap();
+        fx.owner
+            .register_remote_creation(
+                &baka,
+                binding,
+                maka_agent_api::contract::cross_root::WorkSnapshot {
+                    member: WorkMember {
+                        root_id: root.clone(),
+                        session_id: target.clone(),
+                        title: "Remote release".into(),
+                        adopted: false,
+                        archived: false,
+                        working: false,
+                        waiting: false,
+                        failed: false,
+                        preview: None,
+                        updated_at: now(),
+                    },
+                    output_sequence: 0,
+                    run: None,
+                    terminal: None,
+                    summary: None,
+                    interaction: None,
+                },
+            )
+            .await
+            .unwrap();
+        let mut remote = json!({"messageId":"remote","messages":[
+            {"text":"Checks passed"},
+            {"handoff":{"sessionId":uri,"title":"Remote release"}}
+        ]});
+        send(&remote).await;
+        assert_eq!(script.count("direct mode").await, 2);
+        assert_eq!(fx.query("bakaOutbox", json!({})).await["through"], 2);
+
+        fx.mutate(change, json!({"kind":"detach","sessionId":target}))
+            .await;
+        call["messages"][0]["handoff"]["rootId"] = json!(fx.owner.data_source.state_domain);
+        send(&call).await;
+        assert_eq!(script.count("Already sent").await, 1);
+        call["messages"][1]["handoff"]["summary"] = json!("Different build");
+        send(&call).await;
+        assert_eq!(script.count("different content").await, 1);
+        let tail = fx.query("bakaOutbox", json!({"tail":true})).await;
+        assert_eq!(&tail["messages"], messages);
+
+        fx.mutate(change, json!({"kind":"set_mode","id":uri,"mode":"direct"}))
+            .await;
+        let mut conflict = remote.clone();
+        conflict["messages"][1]["handoff"]["rootId"] = json!(fx.owner.data_source.state_domain);
+        send(&conflict).await;
+        assert_eq!(fx.query("bakaOutbox", json!({})).await["through"], 2);
+        send(&json!({"reply":remote})).await;
+        let expected = json!({"rootId":root,"sessionId":target,"title":"Remote release"});
+        let page = fx.query("bakaOutbox", json!({"after":2})).await;
+        assert_eq!(page["through"], 4);
+        assert_eq!(page["messages"][1]["handoff"], expected);
+        assert_eq!(page["preview"], "Remote release");
+
+        let key = wake::watch_key(&uri);
+        let (revision, watch) = fx.owner.baka.read::<wake::Watch>(&key).await.unwrap();
+        let mut watch = watch.unwrap();
+        watch.remote.as_mut().unwrap().snapshot.member.archived = true;
+        fx.owner
+            .baka
+            .storage
+            .batch(vec![Baka::mutation(key, revision, &watch).unwrap()])
+            .await
+            .unwrap();
+        send(&json!({"messageId":"archived","messages":[{"handoff":expected}]})).await;
+        assert_eq!(script.count("direct mode").await, 3);
+        remote["messages"][1]["handoff"] = expected.clone();
+        send(&remote).await;
+        assert_eq!(script.count("Already sent").await, 2);
+        remote["messages"][1]["handoff"]["rootId"] = json!("b".repeat(64));
+        send(&remote).await;
+        assert_eq!(script.count("different content").await, 2);
+        let history = fx
+            .query("bakaOutbox", json!({"sessionId":baka,"tail":true}))
+            .await;
+        assert_eq!(history["through"], 4);
+        assert_eq!(history["messages"][3]["handoff"], expected);
         fx.shutdown().await;
     }
 
@@ -6439,7 +8067,7 @@ mod prompt_tests {
         let decisions = FakeDecisionsService::new(true, FakeDecisionReply::Probability(0.99));
         let script = Arc::new(Script::default());
         let mock = mock_ai(script, move |_script, req, n| async move {
-            let user = super::settings_test_support::last_user(&req);
+            let user = super::settings_test_support::last_baka_user(&req);
             if user.contains("send-user-choice-case") {
                 return match last_tool(&req) {
                     None => tool_call(
@@ -6855,7 +8483,7 @@ mod prompt_tests {
             let observed_send_output_for_plan = observed_send_output_for_plan.clone();
             let created_worker_for_plan = created_worker_for_plan.clone();
             async move {
-                let user = super::settings_test_support::last_user(&req);
+                let user = super::settings_test_support::last_baka_user(&req);
                 let step = super::settings_test_support::tools_after_last_user(&req);
                 if user.contains("create-scheduled-task") {
                     return if step == 0 {

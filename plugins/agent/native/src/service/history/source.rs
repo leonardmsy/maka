@@ -898,7 +898,7 @@ async fn scan_window(
             }),
         };
         let page_size = match shape {
-            Shape::Groups { .. } => 32,
+            Shape::Groups { .. } if !first => 32,
             _ => limit.saturating_add(1).min(32) as u32,
         };
         let mut positions = tree
@@ -1208,10 +1208,12 @@ fn step(chunk: &wire::Chunk) -> bool {
     match chunk.role {
         wire::Role::Failure | wire::Role::Compaction => false,
         wire::Role::Assistant => chunk.field == wire::HistoryField::Thinking,
-        wire::Role::User => chunk
-            .origin
-            .as_ref()
-            .is_some_and(|origin| !matches!(origin, MessageOrigin::Goal { .. })),
+        wire::Role::User => chunk.origin.as_ref().is_some_and(|origin| {
+            !matches!(
+                origin,
+                MessageOrigin::Goal { .. } | MessageOrigin::WorkFactsDelta {}
+            )
+        }),
         _ => true,
     }
 }
@@ -2182,7 +2184,7 @@ pub(crate) async fn source(
 ) -> Result<ui::HistorySourcePage, String> {
     let history = open(owner, scope, &input.session_id).await?;
     let cut = cut(&history, Some(input.through)).await?;
-    let tree = SourceTree::live(&history, &cut)
+    let tree = SourceTree::live(&history, &cut, Some(&scope.cancellation))
         .await
         .map_err(|error| error.to_string())?;
     let mut cache = Cache::default();
@@ -2356,7 +2358,7 @@ pub(crate) async fn prompt(
 ) -> Result<Option<ui::HistoryPrompt>, String> {
     let history = open(owner, scope, &input.session_id).await?;
     let cut = cut(&history, Some(input.through)).await?;
-    let tree = SourceTree::live(&history, &cut)
+    let tree = SourceTree::live(&history, &cut, Some(&scope.cancellation))
         .await
         .map_err(|error| error.to_string())?;
     let selected = selected(

@@ -728,22 +728,17 @@ impl Owner {
             .chain(mcp_registrations.iter())
             .map(|tool| tool.definition.clone())
             .collect();
-        let always_visible: Vec<_> = [
-            baka::SEND_USER,
-            baka::DISMISS_CHOICE,
-            baka::SLEEP,
-            image_generation::NAME,
-            video_view::NAME,
-        ]
-        .into_iter()
-        .chain(discovery::VISIBLE_TOOLS.iter().copied())
-        .chain(
-            goal::tools::NAMES
-                .iter()
-                .copied()
-                .filter(|_| settings.goals),
-        )
-        .collect();
+        let always_visible: Vec<_> = baka::TOOLS
+            .into_iter()
+            .chain([image_generation::NAME, video_view::NAME])
+            .chain(discovery::VISIBLE_TOOLS.iter().copied())
+            .chain(
+                goal::tools::NAMES
+                    .iter()
+                    .copied()
+                    .filter(|_| settings.goals),
+            )
+            .collect();
         let services = context.services();
         let managed = execution.is_some();
         let prepared_tools = tokio::task::spawn_blocking(move || {
@@ -1233,6 +1228,18 @@ impl Owner {
         operation: &maka_plugin_core::operation::RecoveryRef,
         scope: &maka_capabilities::call::Scope,
     ) -> Result<NativeMutation<Created>, String> {
+        if (input.baka_work_mode.is_some() || input.home_room.is_some() || input.guest_agent)
+            && (!matches!(
+                scope.identity,
+                maka_capabilities::call::Identity::Remote { .. }
+            ) || self.store.checkpoint_execution().is_some()
+                || matches!(input.kind, SessionKind::Room))
+        {
+            return Err("agent_user_created_conversation_required".into());
+        }
+        if input.home_room.is_some() && input.guest_agent {
+            return Err("guestAgent cannot be combined with homeRoom".into());
+        }
         let operation = operation.clone();
         self.resource_work(scope, move |owner, scope| {
             Box::pin(async move {
@@ -1346,19 +1353,23 @@ impl Owner {
         let (incognito, parent_session_id, mut permissions, tool_ceiling, caller_fence) =
             match caller {
                 None => {
-                    let defaults = self
-                        .configuration
-                        .runtime_policy()
-                        .await
-                        .map_err(|_| "agent_settings_unavailable")?
-                        .policy
-                        .chat_defaults;
+                    let sandbox_mode = if input.home_room.is_some() || input.guest_agent {
+                        SandboxMode::DangerFullAccess
+                    } else {
+                        self.configuration
+                            .runtime_policy()
+                            .await
+                            .map_err(|_| "agent_settings_unavailable")?
+                            .policy
+                            .chat_defaults
+                            .sandbox_mode
+                    };
                     let permissions = self
                         .initial_permissions
                         .clone()
                         .filter(|_| managed.is_some())
                         .unwrap_or(WorkspacePermissions {
-                            access: match defaults.sandbox_mode {
+                            access: match sandbox_mode {
                                 SandboxMode::ReadOnly => WorkspaceAccess::ReadOnly,
                                 SandboxMode::WorkspaceWrite => WorkspaceAccess::WorkspaceWrite,
                                 SandboxMode::DangerFullAccess => WorkspaceAccess::DangerFullAccess,
@@ -1376,11 +1387,10 @@ impl Owner {
                 ),
             };
         let mut tools = intersect_tools(input.tools, tool_ceiling);
-        // SendUser and sleep follow Baka identity, never a requested tool list.
         if tools.as_ref().is_some_and(|names| {
-            names.iter().any(|name| {
-                name == baka::SEND_USER || name == baka::DISMISS_CHOICE || name == baka::SLEEP
-            })
+            names
+                .iter()
+                .any(|name| baka::TOOLS.contains(&name.as_str()))
         }) {
             return Ok(creation::PreparedCreation::Rejected(
                 Rejection::ToolsUnavailable,
@@ -1704,6 +1714,7 @@ impl Owner {
             caller_fence,
             worktree_pin,
             purpose,
+            input.baka_work_mode,
             is_room.then(|| {
                 input
                     .layout
@@ -1712,6 +1723,7 @@ impl Owner {
             move |binding| StoredSessionConfiguration {
                 incognito,
                 parent_session_id: parent_session_id.clone(),
+                home_room: input.home_room.clone(),
                 backend: backend.clone(),
                 applied_role: applied_role.clone(),
                 compaction_prompt: None,
@@ -1738,7 +1750,9 @@ impl Owner {
         scope: &maka_capabilities::call::Scope,
         _operation: &maka_plugin_core::operation::RecoveryRef,
     ) -> Result<NativeMutation<MetadataResult>, String> {
-        if (input.permissions.is_some() || input.host_capabilities.is_some())
+        if (input.permissions.is_some()
+            || input.host_capabilities.is_some()
+            || input.move_to_conversations)
             && !matches!(
                 scope.identity,
                 maka_capabilities::call::Identity::Remote { .. }
@@ -1823,6 +1837,7 @@ impl Owner {
         self.prepare_configuration(record, ordered, guard, move |configuration| {
             if (input.permissions.is_none()
                 && input.host_capabilities.is_none()
+                && !input.move_to_conversations
                 && input.pinned.is_none())
                 || configuration.title != input.title
             {
@@ -1832,6 +1847,9 @@ impl Owner {
             configuration.labels = input.labels;
             if let Some(pinned) = input.pinned {
                 configuration.pinned = pinned;
+            }
+            if input.move_to_conversations || input.pinned == Some(true) {
+                configuration.home_room = None;
             }
             if let Some(change) = input.permissions {
                 if change.settings.access != configuration.permissions.access {
@@ -1892,26 +1910,39 @@ impl Owner {
             Some(catalog) => catalog.clone(),
             None => self.mcp_projects.catalog(basis.mcp_revision.as_deref())?,
         };
-        let selected = self.select_catalog_tools(
+        Ok(self.select_run_tools(
             &catalog.tools,
-            Some(session),
+            session,
             basis.allowed_tools.as_deref(),
             editing,
-        );
+            basis.model.is_some(),
+            basis.memory_admission,
+        ))
+    }
+    fn select_run_tools(
+        &self,
+        catalog: &crate::tools::Declarations,
+        session: &str,
+        allowed_tools: Option<&[String]>,
+        editing: Option<maka_agent_facts::execution::EditingTools>,
+        is_model: bool,
+        memory_admission: maka_agent_facts::memory::MemoryAdmission,
+    ) -> crate::tools::Declarations {
+        let selected = self.select_catalog_tools(catalog, Some(session), allowed_tools, editing);
         let mut excluded = Vec::new();
-        if basis.model.is_none() {
+        if !is_model {
             excluded.push(compaction::TOOL);
         }
         if !self.is_baka_memory_session(session)
-            || basis.memory_admission == maka_agent_facts::memory::MemoryAdmission::Excluded
+            || memory_admission == maka_agent_facts::memory::MemoryAdmission::Excluded
         {
             excluded.extend(self.baka_memory_tool_names());
         }
-        Ok(if excluded.is_empty() {
+        if excluded.is_empty() {
             selected
         } else {
             selected.excluding(&excluded)
-        })
+        }
     }
     fn baka_memory_tool_names(&self) -> impl Iterator<Item = &str> {
         self.tool_basis
@@ -1933,9 +1964,7 @@ impl Owner {
             .definitions()
             .map(|definition| definition.name.as_str())
             .filter(|name| {
-                let baka_only = *name == baka::SEND_USER
-                    || *name == baka::DISMISS_CHOICE
-                    || *name == baka::SLEEP;
+                let baka_only = baka::TOOLS.contains(name);
                 let memory = *name == discovery::MEMORY;
                 (*name == discovery::COMPLETE && !investigation)
                     || (memory && (!self.settings.scheduled_tasks || !(baka || investigation)))
@@ -1959,6 +1988,17 @@ impl Owner {
         }
     }
 }
+pub(super) fn host_capability_excluded_tools(
+    host_capabilities: HostCapabilities,
+) -> &'static [&'static str] {
+    match (host_capabilities.desktop, host_capabilities.browser) {
+        (true, true) => &[],
+        (false, true) => &["Desktop"],
+        (true, false) => &["Browser"],
+        (false, false) => &["Desktop", "Browser"],
+    }
+}
+
 pub(crate) fn is_external_selection(selection: &maka_agent_facts::executor::Selection) -> bool {
     selection.executor == "external"
         && selection

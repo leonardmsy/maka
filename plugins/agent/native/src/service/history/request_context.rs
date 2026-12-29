@@ -33,6 +33,7 @@ use crate::owner::driver_model::{
             append_step_steering_and_notifications_readonly, replay_run_facts_readonly,
         },
     },
+    work_facts_text,
 };
 use maka_agent_engine::preparation::{
     self, MediaProjection,
@@ -77,7 +78,7 @@ pub(in crate::service) async fn read(
 ) -> Result<ui::HistoryRequestContext, String> {
     let history = open(owner, scope, &input.session_id).await?;
     let cut = cut(&history, Some(input.through)).await?;
-    let tree = SourceTree::live(&history, &cut)
+    let tree = SourceTree::live(&history, &cut, Some(&scope.cancellation))
         .await
         .map_err(|error| error.to_string())?;
     let item = tree
@@ -1159,6 +1160,7 @@ fn reconstruct_history_source<'a>(
                 let mut imported = Vec::new();
                 reconstruct_imported_snapshot(
                     snapshot,
+                    reader.source_path(),
                     config.media_projection,
                     resources,
                     cancellation,
@@ -1354,6 +1356,13 @@ fn reconstruct_history_source<'a>(
                         }));
                     }
                 }
+                if let Some(text) = compacted.work_facts_text(language) {
+                    out.push(ReconstructedEntry::Message(ReconstructedMessage {
+                        message: Message::user(text),
+                        replay_origin: None,
+                        is_native_checkpoint: false,
+                    }));
+                }
                 let through = capture.current.through_sequence;
                 covered_through = Some(through);
                 if let Some((history, cut)) = reader.as_live() {
@@ -1468,6 +1477,14 @@ fn reconstruct_history_source<'a>(
                                 }));
                             }
                         }
+                        if let Some(reference) = &source.spec.work_facts_delta {
+                            let delta = reader.decode(run, reference).await?;
+                            out.push(ReconstructedEntry::Message(ReconstructedMessage {
+                                message: Message::user(work_facts_text(&source.spec, delta)?),
+                                replay_origin: None,
+                                is_native_checkpoint: false,
+                            }));
+                        }
                     }
                     RunInput::Code { .. }
                     | RunInput::ContextCompact { .. }
@@ -1510,6 +1527,7 @@ fn reconstruct_history_source<'a>(
 
 async fn reconstruct_imported_snapshot(
     snapshot: &maka_agent_state::session_history::snapshot::Snapshot,
+    path: &[RunId],
     media_projection: MediaProjection,
     resources: &ModelPreparationResources,
     cancellation: &tokio_util::sync::CancellationToken,
@@ -1527,9 +1545,41 @@ async fn reconstruct_imported_snapshot(
                 session: msg.artifact_scope.session,
             };
             let mut assistant_parts = Vec::new();
-            for reference in &msg.parts {
+            for (part_ordinal, reference) in msg.parts.iter().enumerate() {
                 if cancellation.is_cancelled() {
                     return Err(maka_agent_engine::RunError::Cancelled);
+                }
+                if msg.role == HistoricalRole::Tool {
+                    let (call_id, name, projection, is_error) =
+                        crate::owner::driver_model::imported_tool(
+                            snapshot,
+                            path,
+                            ordinal,
+                            part_ordinal as u64,
+                            reference,
+                            resources,
+                            cancellation,
+                        )
+                        .await?;
+                    let output = preparation::project_durable_projection(
+                        preparation::MediaSource::Snapshot {
+                            snapshot,
+                            scope: scope.clone().into(),
+                        },
+                        &projection,
+                        is_error,
+                        maka_agent_facts::language::Language::EN,
+                        media_projection,
+                        resources,
+                        cancellation,
+                    )
+                    .await?;
+                    out.push(ReconstructedMessage {
+                        message: Message::tool(call_id, name, output),
+                        replay_origin: None,
+                        is_native_checkpoint: false,
+                    });
+                    continue;
                 }
                 let Ok(part) = snapshot
                     .with_imported_content(ordinal, reference, |reader| {
@@ -1582,42 +1632,6 @@ async fn reconstruct_imported_snapshot(
                     ImportedPart::Model { part } if msg.role == HistoricalRole::Assistant => {
                         if let Some(projected) = preparation::assistant_part(&part)? {
                             assistant_parts.push(projected);
-                        }
-                    }
-                    ImportedPart::ToolReturn {
-                        call_id,
-                        name,
-                        result,
-                    } if msg.role == HistoricalRole::Tool => {
-                        if !assistant_parts.is_empty() {
-                            out.push(ReconstructedMessage {
-                                message: Message::Assistant {
-                                    content: std::mem::take(&mut assistant_parts),
-                                    provider_options: None,
-                                },
-                                replay_origin: None,
-                                is_native_checkpoint: false,
-                            });
-                        }
-                        if let Ok(output) = preparation::project_durable_projection(
-                            preparation::MediaSource::Snapshot {
-                                snapshot,
-                                scope: scope.clone().into(),
-                            },
-                            &result.body.projection,
-                            result.body.is_error,
-                            maka_agent_facts::language::Language::EN,
-                            media_projection,
-                            resources,
-                            cancellation,
-                        )
-                        .await
-                        {
-                            out.push(ReconstructedMessage {
-                                message: Message::tool(call_id, name, output),
-                                replay_origin: None,
-                                is_native_checkpoint: false,
-                            });
                         }
                     }
                     _ => {}

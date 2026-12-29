@@ -716,28 +716,11 @@ pub(in crate::owner) fn format_baka_choice_im_already_resolved(
     }
 }
 
-pub(in crate::owner) const OPEN_CHOICES_TRANSIENT_PREFIX: &str = "[Open user action cards";
-
-pub(in crate::owner) fn format_open_choices_transient_note(
-    open_choices: &[BakaOpenChoice],
-) -> String {
-    let mut lines = Vec::with_capacity(open_choices.len() + 1);
-    lines.push(format!(
-        "{OPEN_CHOICES_TRANSIENT_PREFIX} (visible in pinned queue; use DismissChoice to close silently)]"
-    ));
-    for item in open_choices {
-        let prompt_summary: String = item.choices.prompt.chars().take(120).collect();
-        let ellipsis = if item.choices.prompt.chars().count() > 120 {
-            "…"
-        } else {
-            ""
-        };
-        lines.push(format!(
-            "- id={} seq={}: {}{}",
-            item.choices.id, item.sequence, prompt_summary, ellipsis
-        ));
-    }
-    lines.join("\n")
+pub(in crate::owner) fn format_open_choices(items: &[BakaOpenChoice]) -> String {
+    let data = serde_json::to_string(items)
+        .expect("choice cards serialize to JSON")
+        .replace('<', "\\u003c");
+    format!("<open_choices>\n{data}\n</open_choices>")
 }
 
 pub(in crate::owner) fn format_baka_choice_im_invalid(
@@ -2586,8 +2569,10 @@ mod tests {
             "text": "Hello from before choices",
             "at": 1700000000000i64
         });
-        let parsed: BakaMessage = serde_json::from_value(legacy).expect("legacy BakaMessage");
+        let parsed: BakaMessage =
+            serde_json::from_value(legacy.clone()).expect("legacy BakaMessage");
         assert!(parsed.choices.is_none());
+        assert_eq!(serde_json::to_value(&parsed).unwrap(), legacy);
         assert_eq!(preview_message(&parsed), "Hello from before choices");
 
         let prompt = validate_and_normalize_choice(&sample_choice_input())
@@ -2603,7 +2588,7 @@ mod tests {
             choices: Some(prompt),
             at: 1700000000001,
             turn_id: Some("turn-1".into()),
-            worker_session_id: None,
+            handoff: None,
             reply_to_message_id: None,
         };
         assert_eq!(preview_message(&choice_only), "Deploy to production?");

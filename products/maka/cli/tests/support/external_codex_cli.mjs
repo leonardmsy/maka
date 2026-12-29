@@ -376,6 +376,13 @@ async function terminal(status) {
 }
 const sleepUsage = { inputTokens: 1200, outputTokens: 120, thoughtTokens: 70, totalTokens: 1320 };
 
+function submittedJob(text) {
+  const marker = 'MAKA_EXTERNAL_CASE ';
+  const start = text.lastIndexOf(marker + '{"');
+  if (start < 0) throw Error('Missing task in prompt');
+  return JSON.parse(text.slice(start + marker.length).split('\n')[0]);
+}
+
 async function acp(id, method, params) {
   if (method === 'initialize') {
     const systemPromptAppend = !existsSync(
@@ -420,9 +427,7 @@ async function acp(id, method, params) {
       turn = id;
       return record('ready', { thread, promptId: id, text, held: true });
     }
-    const start = text.lastIndexOf('MAKA_EXTERNAL_CASE ');
-    if (start === -1) throw Error('Missing task in ACP prompt');
-    const submitted = JSON.parse(text.slice(start + 'MAKA_EXTERNAL_CASE '.length).split('\n')[0]);
+    const submitted = submittedJob(text);
     if (job) {
       if (job.label !== 'ACP-goal' || submitted.label !== 'ACP-goal-resumed')
         throw Error('Duplicate ACP task prompt');
@@ -438,7 +443,11 @@ async function acp(id, method, params) {
         await event('session/update', { sessionId: thread, update });
       }
     }
-    if (job.label !== 'ACP-followup' && job.label !== 'ACP-baka-cancel') {
+    if (
+      job.label !== 'ACP-followup' &&
+      job.label !== 'ACP-baka-cancel' &&
+      job.label !== 'ACP-baka-ack-cancel'
+    ) {
       await event('session/update', {
         sessionId: thread,
         update: {
@@ -460,11 +469,43 @@ async function acp(id, method, params) {
       );
       return job.label === 'ACP-nested' ? nested : Promise.all([nested, exec(hold)]);
     }
-    if (['ACP-baka-sleep', 'ACP-baka-overrun', 'ACP-baka-cancel'].includes(job.label)) {
+    if (
+      [
+        'ACP-baka-choice',
+        'ACP-baka-sleep',
+        'ACP-baka-overrun',
+        'ACP-baka-cancel',
+        'ACP-baka-ack-cancel',
+      ].includes(job.label)
+    ) {
+      const message =
+        job.label === 'ACP-baka-choice'
+          ? {
+              text: 'Release review',
+              choices: {
+                id: 'release',
+                prompt: 'Publish now?',
+                options: [{ id: 'yes', label: 'Publish' }],
+              },
+            }
+          : { text: 'All done.' };
+      if (job.label === 'ACP-baka-ack-cancel') {
+        await event('session/update', {
+          sessionId: thread,
+          update: {
+            sessionUpdate: 'tool_call',
+            toolCallId: 'sleep-call-1',
+            name: 'mcp_maka_sleep',
+            title: 'Run mcp_maka_sleep',
+            status: 'in_progress',
+          },
+        });
+      }
       const result = await callTool('sleep', {
-        reply: { messageId: job.label, messages: [{ text: 'All done.' }] },
+        reply: { messageId: job.label, messages: [message] },
       });
       await record('slept', { text: result.content[0].text });
+      if (job.label === 'ACP-baka-ack-cancel') return;
       if (job.label === 'ACP-baka-cancel') {
         await event('session/update', {
           sessionId: thread,
@@ -725,7 +766,7 @@ async function acp(id, method, params) {
   if (method === 'session/cancel' && params.sessionId === thread) {
     if (['ACP-handoff', 'ACP-manual'].includes(job.label))
       return record('cancel_pending', { thread });
-    if (job.label === 'ACP-baka-cancel') {
+    if (job.label === 'ACP-baka-cancel' || job.label === 'ACP-baka-ack-cancel') {
       await record('cancel');
       return reply(turn, { stopReason: 'cancelled', usage: sleepUsage });
     }
@@ -836,10 +877,8 @@ createInterface({ input: process.stdin }).on('line', (line) => {
       }
       if (method === 'turn/start') {
         if (turn || params.threadId !== thread) throw Error('Duplicate or wrong turn');
-        const text = params.input.find((part) => part.type === 'text').text,
-          marker = text.lastIndexOf('MAKA_EXTERNAL_CASE ');
-        if (marker < 0) throw Error('Missing closed test input');
-        job = JSON.parse(text.slice(marker + 'MAKA_EXTERNAL_CASE '.length).split('\n')[0]);
+        const text = params.input.find((part) => part.type === 'text').text;
+        job = submittedJob(text);
         if (!['A', 'B', 'C', 'D', 'E', 'F', 'lost-wait'].includes(job.label))
           throw Error('Unknown test scenario');
         turn = randomUUID();
@@ -912,6 +951,16 @@ createInterface({ input: socket }).on('line', (line) => {
       }
       if (command.action === 'release_cancel' && ['ACP-handoff', 'ACP-manual'].includes(job?.label))
         return reply(turn, { stopReason: 'cancelled' });
+      if (command.action === 'ack_sleep' && job?.label === 'ACP-baka-ack-cancel') {
+        return event('session/update', {
+          sessionId: thread,
+          update: {
+            sessionUpdate: 'tool_call_update',
+            toolCallId: 'sleep-call-1',
+            status: 'completed',
+          },
+        });
+      }
       if (command.action === 'challenge' && job && !finished)
         return record('challenge', { nonce: command.nonce, thread, turn });
       if (
