@@ -18,7 +18,7 @@
  */
 
 use maka_agent_facts::tools::{ToolExecutor, ToolFuture};
-use maka_code_runtime::{CellContext, CellLimits, CellResult, CellStore};
+use maka_code_runtime::{CellContext, CellLimits, CellOutput, CellResult, CellStore};
 use maka_js_runtime::CodeExecutor;
 use serde_json::{Value, json};
 use std::sync::{
@@ -148,6 +148,53 @@ async fn exit_and_non_json_inputs_stop_before_tool_or_draft_dispatch() {
     assert_eq!(value, json!(true));
     assert!(tool_calls.is_empty(), "{tool_calls:?}");
     assert_eq!(dispatched.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn console_output_is_kept_when_the_cell_later_fails() {
+    let tools = Arc::new(Tools(|value: Value| -> ToolFuture {
+        Box::pin(async move { Ok(value) })
+    }));
+    let context = CellContext::new(CellStore::temporary().unwrap(), vec![]).unwrap();
+    let result = CodeExecutor::new(CellLimits::default())
+        .unwrap()
+        .execute_with_context(
+            r#"
+        const result = await tools.echo({ files: ["a", "b"] });
+        console.log("result:", result, 10n, undefined, new TypeError("bad input"));
+        const shared = { size: 2n };
+        const cyclic = { first: shared, second: shared, reason: Error("inner") };
+        cyclic.nested = [cyclic];
+        console.log();
+        console.error(cyclic);
+        throw Error("later");
+        "#
+            .into(),
+            tools,
+            CancellationToken::new(),
+            context.clone(),
+        )
+        .await
+        .unwrap();
+    let CellResult::Failure { error, .. } = result else {
+        panic!("{result:?}")
+    };
+    assert_eq!(error.message, "Error: later");
+    let logged: Vec<_> = context
+        .take_output()
+        .into_iter()
+        .map(|output| match output {
+            CellOutput::Text { text } => text,
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        logged,
+        [
+            r#"result: {"files":["a","b"]} 10 undefined TypeError: bad input"#,
+            r#"{"first":{"size":"2"},"second":{"size":"2"},"reason":"Error: inner","nested":["[Circular]"]}"#,
+        ]
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

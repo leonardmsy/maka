@@ -148,12 +148,13 @@ pub(super) fn definition(language: CodeLanguage) -> ToolDefinition {
     ToolDefinition {
         freeform: Some(maka_agent_facts::tools::FreeformGrammar::Lark { definition: EXEC_GRAMMAR.into() }), output_schema: None, provider: None,
         name: "exec".into(),
-        description: r#"Orchestrate tool calls in a fresh V8 async ES module. Use top-level await and output helpers; top-level return, Node, filesystem, network, imports and console are unavailable.
+        description: r#"Orchestrate tool calls in a fresh V8 async ES module. Use top-level await and output helpers; top-level return, Node, filesystem, network and imports are unavailable.
 Pass raw JavaScript on freeform transports; on JSON-only transports put the same source in code. Optional first line: // @exec: {"yield_time_ms": 30000, "max_output_tokens": 10000}
 Extend yield_time_ms (up to 600000) for long builds/tests.
 Call tools.<name>(input). Names are normalized JavaScript identifiers. Await every intended operation, including Promise.all/Promise.allSettled. When the module finishes, unawaited operations are cancelled; admitted Host effects still settle before completion.
 Helpers:
 - text(value): emit a string or JSON value.
+- console.log/info/warn/error/debug(...values): emit the values as text, joined by spaces; objects as JSON.
 - image(value, detail?): emit a Host image, MCP image block or base64 data URL; image_url objects are accepted. detail is auto/low/high/original; an explicit argument overrides embedded detail.
 - audio(value): emit a Host audio ref (e.g. Read result with {mimeType, ref}), MCP audio block, audio_url object or base64 data URL. Audio is delivered as native model input when supported; unsupported models receive an explicit notice.
 - video(value): emit a Host video ref (e.g. Read result with {mimeType, ref}), MCP video resource block, video_url object or base64 data URL. Video is delivered as native model input when supported; unsupported models receive an explicit notice.
