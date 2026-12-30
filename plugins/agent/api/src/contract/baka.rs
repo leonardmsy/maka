@@ -190,6 +190,21 @@ impl BakaChoicePrompt {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "AgentBakaHandoff")]
+pub struct BakaHandoff {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(min = 1))]
+    pub root_id: Option<String>,
+    #[schemars(length(min = 1))]
+    pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+}
+
 /// One message the Baka deliberately sent to its user.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -211,16 +226,14 @@ pub struct BakaMessage {
     /// Optional non-blocking inline choice card attached to this message.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub choices: Option<BakaChoicePrompt>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff: Option<BakaHandoff>,
     /// Milliseconds since the Unix epoch when the message was recorded.
     pub at: i64,
     /// The Turn whose work sent this message, so clients can show it as that
     /// Turn's reply.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn_id: Option<String>,
-    /// Worker Session whose completion or result this message reports, when known
-    /// from structured attribution (never guessed from text, title, or ordering).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub worker_session_id: Option<String>,
     /// Optional user message ID in this Baka session that this message explicitly replies to.
     /// Host-validated at publish time; omitted for ordinary adjacent Q&A.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -410,4 +423,131 @@ pub enum BakaChoiceDismissResult {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         choice_resolution_revision: Option<u64>,
     },
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[schemars(rename = "AgentWorkMode")]
+pub enum WorkMode {
+    #[default]
+    Delegated,
+    Direct,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[schemars(rename = "AgentWorkBucket")]
+pub enum WorkBucket {
+    NeedsYou,
+    InProgress,
+    Done,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[schemars(rename = "AgentWorkItemOverride")]
+pub enum WorkItemOverride {
+    Proposed,
+    Blocked,
+}
+
+#[derive(
+    Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "AgentWorkMemberRef")]
+pub struct WorkMemberRef {
+    pub root_id: String,
+    pub session_id: String,
+}
+
+impl WorkMemberRef {
+    pub fn qualified_id(&self) -> String {
+        format!("maka://root/{}/session/{}", self.root_id, self.session_id)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "AgentWorkMember")]
+pub struct WorkMember {
+    pub root_id: String,
+    pub session_id: String,
+    pub title: String,
+    pub adopted: bool,
+    pub archived: bool,
+    pub working: bool,
+    pub waiting: bool,
+    pub failed: bool,
+    pub preview: Option<String>,
+    pub updated_at: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "AgentWorkItem")]
+pub struct WorkItem {
+    pub id: String,
+    pub title: String,
+    pub mode: WorkMode,
+    pub bucket: WorkBucket,
+    pub status_override: Option<WorkItemOverride>,
+    pub members: Vec<WorkMember>,
+    pub open_choices: Vec<BakaOpenChoice>,
+    pub muted_needs_you: bool,
+    pub updated_at: u64,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "AgentBakaWorkItemsRead")]
+pub struct BakaWorkItemsRead {}
+
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "AgentBakaWorkItems")]
+pub struct BakaWorkItems {
+    pub session_id: Option<String>,
+    pub items: Vec<WorkItem>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(
+    tag = "kind",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+#[schemars(rename = "AgentBakaWorkChange")]
+pub enum BakaWorkChange {
+    Adopt {
+        #[serde(default)]
+        root_id: Option<String>,
+        session_id: String,
+        #[serde(default)]
+        mode: WorkMode,
+    },
+    Detach {
+        #[serde(default)]
+        root_id: Option<String>,
+        session_id: String,
+    },
+    DetachItem {
+        id: String,
+    },
+    SetMode {
+        id: String,
+        mode: WorkMode,
+    },
+    MuteNeedsYou {
+        id: String,
+        muted: bool,
+    },
+}
+
+#[derive(Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "AgentBakaWorkChanged")]
+pub struct BakaWorkChanged {
+    pub id: String,
 }

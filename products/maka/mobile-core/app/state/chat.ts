@@ -95,6 +95,7 @@ import {
 import { hapticImpact, hapticNotification, hapticSelection } from './preferences';
 import {
   isHostBakaSession,
+  rememberHostBakaSession,
   listHostModels,
   manageRoom,
   readRoom,
@@ -1337,7 +1338,7 @@ export function createConversationController(
             );
         }
       }
-      return true;
+      return result;
     } catch (cause) {
       if (isCurrent(generation)) {
         const message = cause instanceof Error ? cause.message : String(cause);
@@ -1495,10 +1496,12 @@ export function createConversationController(
     return historyFlight;
   };
 
+  let modelRead = 0;
   const loadModels = async () => {
     const connection = activeHostInfo(rootId);
     if (!connection || isRoom()) return;
-    const current = () => !disposed && connection.generation === activeHostInfo(rootId)?.generation;
+    const read = ++modelRead;
+    const current = () => read === modelRead && isCurrent(connection.generation);
     const metadata = connection.endpoints.includes('settings')
       ? loadModelCatalog(settingsRpc(rootId))
       : null;
@@ -1927,6 +1930,7 @@ export function createConversationController(
         generation,
       );
       if (!isCurrent(generation)) return;
+      if (head.isBaka === true) rememberHostBakaSession(rootId, sessionId);
       if (isActiveBakaOutboxHead(head, sessionId)) bakaGeneration.set(generation);
       else if (bakaGeneration() === generation) bakaGeneration.set(undefined);
       if (head.isBaka === false) nonBakaGeneration.set(generation);
@@ -1939,15 +1943,13 @@ export function createConversationController(
     error.set(null);
     loading.set(true);
     const stop = stoppingTarget();
-    void checkBakaIdentity();
-    void refreshQueue();
     try {
-      const [snapshot] = await Promise.all([
-        loadObserve(),
-        loadHistory(),
-        loadInteractions(),
-        loadModels(),
-      ]);
+      const transcript = Promise.all([loadObserve(), loadHistory()]);
+      void checkBakaIdentity();
+      void refreshQueue();
+      void loadInteractions();
+      void loadModels();
+      const [snapshot] = await transcript;
       if (snapshot && stop?.phase === 'unknown' && stopRequest() === stop) stopRequest.set(null);
       return snapshot;
     } finally {

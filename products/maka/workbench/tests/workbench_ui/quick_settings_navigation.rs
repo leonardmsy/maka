@@ -54,7 +54,7 @@ impl QuickSettingsHost {
     }
 }
 
-fn fixture_app_with(
+pub(super) fn fixture_app_with(
     fixture: &str,
     viewport: Size<nsh_core::Points>,
     environment: Environment,
@@ -89,7 +89,7 @@ fn fixture_app_with(
     nsh_testing::Headless::start(config).unwrap()
 }
 
-fn fixture_app(fixture: &str) -> nsh_testing::Headless {
+pub(super) fn fixture_app(fixture: &str) -> nsh_testing::Headless {
     fixture_app_with(
         fixture,
         Size::new(px(720.0), px(720.0)),
@@ -663,6 +663,65 @@ fn shared_journal_initial_pending_retries_after_transient_failure_and_reuses_inf
     .unwrap();
 }
 
+#[test]
+fn shared_journal_recovers_voice_asset_install_and_remove_receipts() {
+    let mut app = settings_journal_app();
+    app.wait_for("text:scenario:none").unwrap();
+    app.press("role:button[Open voice scenario]").unwrap();
+    app.press("role:button[Run voice asset recovery test]")
+        .unwrap();
+    app.wait_for(
+        "text:voice-recovery:recovered=voiceAssetInstall:va-1,voiceAssetInstall:va-2,voiceAssetRemove:va-3,voiceAssetInstall:va-4 errors=voiceAssetInstall:Proxy refused",
+    )
+    .unwrap();
+}
+
+#[test]
+fn shared_journal_voice_asset_download_survives_navigation_cancels_and_unblocks_writes() {
+    let mut app = settings_journal_app();
+    app.wait_for("text:scenario:none").unwrap();
+    app.press("role:button[Open voice-bg scenario]").unwrap();
+    app.wait_for("text:dictation-page-mounted").unwrap();
+
+    // 1. Start download: busy=true (blocks conflicting writes) while navBusy=false (navigation stays open).
+    app.press("role:button[Start whisper download]").unwrap();
+    app.wait_for(
+        "text:bg-state:mounted=true busy=true navBusy=false installing=whisper-base-int8 canCancel=true polling=true cancels=0 blockedWrite=0 removes=0 policyWrites=0 step=downloading",
+    )
+    .unwrap();
+
+    // 2. Leave Settings mid-download: download stays alive (cancels=0), polling pauses, conflicting write is fenced.
+    app.press("role:button[Leave settings mid-download]")
+        .unwrap();
+    app.wait_for(
+        "text:bg-state:mounted=false busy=true navBusy=false installing=whisper-base-int8 canCancel=true polling=false cancels=0 blockedWrite=0 removes=0 policyWrites=0 step=downloading",
+    )
+    .unwrap();
+
+    // 3. Return to Dictation Settings: re-attaches with active download, polling resumed, and live Cancel.
+    app.press("role:button[Return to dictation settings]")
+        .unwrap();
+    app.wait_for("text:dictation-page-mounted").unwrap();
+    app.wait_for(
+        "text:bg-state:mounted=true busy=true navBusy=false installing=whisper-base-int8 canCancel=true polling=true cancels=0 blockedWrite=0 removes=0 policyWrites=0 step=downloading",
+    )
+    .unwrap();
+
+    // 4. Cancel the original Call: settles download and releases busy fence.
+    app.press("role:button[Cancel whisper download]").unwrap();
+    app.wait_for(
+        "text:bg-state:mounted=true busy=false navBusy=false installing=none canCancel=false polling=false cancels=1 blockedWrite=0 removes=0 policyWrites=0 step=downloading",
+    )
+    .unwrap();
+
+    // 5. Subsequent asset remove + policy write succeed cleanly on the newly attached operations owner.
+    app.press("role:button[Run subsequent writes]").unwrap();
+    app.wait_for(
+        "text:bg-state:mounted=true busy=false navBusy=false installing=none canCancel=false polling=false cancels=1 blockedWrite=0 removes=1 policyWrites=1 step=done",
+    )
+    .unwrap();
+}
+
 const SIDEBAR_HOVER_CLOSE_DELAY: Duration = Duration::from_millis(180);
 const SIDEBAR_FLOATING: &str = "text:Floating navigation";
 const SIDEBAR_DOCKED: &str = "text:Docked navigation";
@@ -688,6 +747,7 @@ fn sidebar_width_survives_workspace_switches_and_hover_peek() {
     app.press(SIDEBAR_TOGGLE_EXPAND).unwrap();
     app.wait_for(SIDEBAR_DOCKED).unwrap();
     let initial = divider_x(&app);
+    let navigation = app.screen().id("id:docked-navigation").unwrap();
     app.drag(handle, point(px(48.0), px(0.0)), Default::default())
         .unwrap();
     let wider = divider_x(&app);
@@ -695,8 +755,8 @@ fn sidebar_width_survives_workspace_switches_and_hover_peek() {
 
     app.press_key("f7").unwrap();
     app.wait_for("text:mode:rooms").unwrap();
-    app.press(SIDEBAR_TOGGLE_EXPAND).unwrap();
-    app.wait_for("text:Docked rooms").unwrap();
+    app.wait_for("text:Rooms pane").unwrap();
+    assert_eq!(app.screen().id("id:docked-navigation").unwrap(), navigation);
     assert_eq!(divider_x(&app), wider);
 
     app.drag(handle, point(px(-80.0), px(0.0)), Default::default())
@@ -705,7 +765,8 @@ fn sidebar_width_survives_workspace_switches_and_hover_peek() {
     assert!(narrower < initial);
 
     app.press_key("f7").unwrap();
-    app.wait_for(SIDEBAR_DOCKED).unwrap();
+    app.wait_for("text:mode:conversations").unwrap();
+    assert_eq!(app.screen().id("id:docked-navigation").unwrap(), navigation);
     assert_eq!(divider_x(&app), narrower);
 
     let navigation_width = |app: &nsh_testing::Headless, selector: &str| {
@@ -813,13 +874,12 @@ fn sidebar_hover_peek_windows_top_chrome_mode_switch_releases_hover() {
     app.hover(SIDEBAR_TOGGLE_EXPAND).unwrap();
     app.wait_for(SIDEBAR_FLOATING).unwrap();
 
-    // Switching workspaceMode while the pointer rests on the top-chrome toggle must release the
-    // previous workspace's hover state so returning does not falsely arm waitForExit.
     app.press_key("f7").unwrap();
     app.wait_for("text:mode:rooms").unwrap();
-    assert_eq!(app.screen().matches(SIDEBAR_FLOATING), Ok(false));
+    app.wait_for_gone(SIDEBAR_FLOATING, Duration::from_secs(2))
+        .unwrap();
 
-    app.hover("role:button[Away from rooms]").unwrap();
+    app.hover(SIDEBAR_AWAY).unwrap();
     app.press_key("f7").unwrap();
     app.wait_for("text:mode:conversations").unwrap();
 
@@ -1486,7 +1546,6 @@ fn whats_new_sidebar_dock_stays_single_mounted_across_modes_and_preserves_dismis
         floating_bounds
     );
 
-    // Expanding the sidebar docks the card inside Conversations above the fixed Settings footer.
     app.press("role:button[Toggle Sidebar]").unwrap();
     app.wait_until(
         "card docks in conversations sidebar",
@@ -1516,35 +1575,22 @@ fn whats_new_sidebar_dock_stays_single_mounted_across_modes_and_preserves_dismis
         conv_settings
     );
 
-    // Switching to Rooms keeps the card docked above the Rooms Settings footer without jumping.
+    let mounted = app.screen().id(card).unwrap();
     app.press("role:button[Toggle Mode]").unwrap();
     app.wait_for("text:mode:rooms").unwrap();
-    app.wait_for("role:button[Rooms Settings]").unwrap();
-    app.wait_until(
-        "card docks in rooms sidebar",
-        Duration::from_secs(2),
-        |screen| {
-            screen
-                .layout(card)
-                .ok()
-                .flatten()
-                .is_some_and(|l| l.bounds.origin.x < px(220.0))
-        },
-    )
-    .unwrap();
     assert_eq!(app.screen().count(card), Ok(1));
-    let rooms_card = app.screen().layout(card).unwrap().unwrap().bounds;
-    let rooms_settings = app
-        .screen()
-        .layout("role:button[Rooms Settings]")
-        .unwrap()
-        .unwrap()
-        .bounds;
-    assert!(
-        rooms_card.origin.y + rooms_card.size.height <= rooms_settings.origin.y,
-        "expected Rooms docked card above Settings footer: card={:?} footer={:?}",
-        rooms_card,
-        rooms_settings
+    assert_eq!(app.screen().id(card).unwrap(), mounted);
+    assert_eq!(
+        app.screen().layout(card).unwrap().unwrap().bounds,
+        conv_card
+    );
+    assert_eq!(
+        app.screen()
+            .layout("role:button[Sidebar Settings]")
+            .unwrap()
+            .unwrap()
+            .bounds,
+        conv_settings
     );
 
     // Collapsing moves the single card back to top-right without re-triggering updater.state IPC.
@@ -1730,6 +1776,137 @@ fn whats_new_short_viewports_keep_sidebar_footer_and_modal_chrome_unclipped() {
         short_modal.screen().matches("text:What's New in 0.4.0"),
         Ok(false)
     );
+}
+
+#[test]
+fn sidebar_pulses_only_for_visible_work_and_stops_on_idle() {
+    use nsh_core::{Keyframes, MountItem};
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    let mut app = fixture_app_with(
+        "tests/fixtures/sidebar-row-stability.tsx",
+        Size::new(px(360.0), px(640.0)),
+        Environment {
+            os: Os::MacOs,
+            idiom: Idiom::Desktop,
+            ..Environment::default()
+        },
+        true,
+    );
+    app.wait_for("text:Working review").unwrap();
+    let activity = |app: &mut nsh_testing::Headless, state: &str| {
+        app.send_host_event(
+            "catalog-tick",
+            serde_json::json!({"id": "s-working", "activity": state}),
+        )
+        .unwrap();
+    };
+    activity(&mut app, "idle");
+    let pulse = Arc::new(Mutex::new(None));
+    let observed = pulse.clone();
+    let saw_spin = Arc::new(AtomicBool::new(false));
+    let spin_flag = saw_spin.clone();
+    app.observe(move |_, batch| {
+        let mut active = observed.lock().unwrap();
+        for item in &batch.items {
+            match item {
+                MountItem::ViewStyle { style, .. }
+                    if style
+                        .animation
+                        .is_some_and(|a| a.keyframes == Keyframes::Spin) =>
+                {
+                    spin_flag.store(true, Ordering::Release);
+                }
+                MountItem::ViewStyle { id, style }
+                    if style.animation.is_some_and(|a| {
+                        a.keyframes == Keyframes::Pulse
+                            && a.duration >= 2200.0
+                            && a.duration <= 2600.0
+                    }) =>
+                {
+                    *active = Some(*id);
+                }
+                MountItem::Delete { id } | MountItem::ViewStyle { id, .. }
+                    if *active == Some(*id) =>
+                {
+                    *active = None;
+                }
+                _ => {}
+            }
+        }
+    });
+    let pulsing = || pulse.lock().unwrap().is_some();
+    activity(&mut app, "working");
+    assert!(pulsing());
+    let working_bg = app
+        .screen()
+        .view_style("id:sidebar-session-status-s-working")
+        .unwrap()
+        .unwrap()
+        .background_color;
+    app.send_host_event("sidebar-visible", false.into())
+        .unwrap();
+    assert!(!pulsing());
+    app.send_host_event("sidebar-visible", true.into()).unwrap();
+    assert!(pulsing());
+    let unread_style_motion = app
+        .screen()
+        .view_style("id:sidebar-session-status-s-unread")
+        .unwrap()
+        .unwrap();
+    assert!(unread_style_motion.background_color.is_some());
+    assert_eq!(unread_style_motion.border_widths[0], px(0.0));
+
+    app.set_environment("reduce motion", |env| env.reduce_motion = true)
+        .unwrap();
+    assert!(!pulsing());
+    let unread_style_reduced = app
+        .screen()
+        .view_style("id:sidebar-session-status-s-unread")
+        .unwrap()
+        .unwrap();
+    let working_style_reduced = app
+        .screen()
+        .view_style("id:sidebar-session-status-s-working")
+        .unwrap()
+        .unwrap();
+    assert!(unread_style_reduced.background_color.is_none());
+    assert!(unread_style_reduced.border_widths[0] > px(0.0));
+    assert!(working_style_reduced.background_color.is_some());
+    assert_eq!(working_style_reduced.border_widths[0], px(0.0));
+
+    app.set_environment("restore motion", |env| env.reduce_motion = false)
+        .unwrap();
+    assert!(pulsing());
+    let unread_style_restored = app
+        .screen()
+        .view_style("id:sidebar-session-status-s-unread")
+        .unwrap()
+        .unwrap();
+    assert!(unread_style_restored.background_color.is_some());
+    assert_eq!(unread_style_restored.border_widths[0], px(0.0));
+    activity(&mut app, "waiting");
+    assert!(!pulsing());
+    let waiting_bg = app
+        .screen()
+        .view_style("id:sidebar-session-status-s-working")
+        .unwrap()
+        .unwrap()
+        .background_color;
+    assert_ne!(working_bg, waiting_bg);
+    assert!(
+        app.screen()
+            .matches("role:button[Open conversation Working review · Waiting for you]")
+            .unwrap()
+    );
+    activity(&mut app, "working");
+    assert!(pulsing());
+    activity(&mut app, "idle");
+    assert!(!pulsing());
+    assert!(!saw_spin.load(Ordering::Acquire));
 }
 
 #[test]
@@ -2187,7 +2364,7 @@ fn plugin_error_escape_hatches_render_and_trigger_by_root_scope() {
 }
 
 #[test]
-fn pinned_section_header_aligns_left_with_projects_header() {
+fn pinned_section_header_aligns_left_with_chats_header() {
     let mut app = fixture_app_with(
         "tests/fixtures/sidebar-add-project.tsx",
         Size::new(px(640.0), px(720.0)),
@@ -2202,8 +2379,10 @@ fn pinned_section_header_aligns_left_with_projects_header() {
     app.wait_for("role:button[Seed sessions]").unwrap();
     app.press("role:button[Seed sessions]").unwrap();
     app.wait_for("text:Pinned").unwrap();
-    app.wait_for("text:Projects").unwrap();
+    app.wait_for("text:Chats").unwrap();
 
+    app.wait_for("role:button[Add project]").unwrap();
+    assert!(!app.screen().matches("text:Projects").unwrap());
     let pinned_button_x = f32::from(
         app.screen()
             .layout("role:button[Collapse Pinned]")
@@ -2222,70 +2401,23 @@ fn pinned_section_header_aligns_left_with_projects_header() {
             .origin
             .x,
     );
-    let projects_x = f32::from(
+    let chats_x = f32::from(
         app.screen()
-            .layout("text:Projects")
+            .layout("text:Chats")
             .unwrap()
             .unwrap()
             .bounds
             .origin
             .x,
     );
+    let label_inset = 8.0 + 12.0 + 6.0;
     assert!(
-        (pinned_button_x + 8.0 - projects_x).abs() <= 0.5,
-        "Pinned button content origin ({}) should align with Projects header ({projects_x})",
-        pinned_button_x + 8.0
+        (pinned_button_x + label_inset - chats_x).abs() <= 0.5,
+        "Chats label ({chats_x}) should follow the same inset, chevron and gap as Pinned"
     );
     assert!(
-        (pinned_x - (projects_x + 18.0)).abs() <= 0.5,
-        "Pinned label ({pinned_x}) should be left-aligned after the 12pt chevron + 6pt gap from Projects ({projects_x})"
-    );
-}
-
-#[test]
-fn sidebar_baka_entry_does_not_render_baka_worker_rows() {
-    let mut app = fixture_app_with(
-        "tests/fixtures/sidebar-baka-no-children.tsx",
-        Size::new(px(360.0), px(640.0)),
-        Environment {
-            os: Os::MacOs,
-            idiom: Idiom::Desktop,
-            ..Environment::default()
-        },
-        false,
-    );
-
-    // Baka entry stays visible with its live status and open-choice badge.
-    app.wait_for("role:button[Baka · Waiting for you]").unwrap();
-    app.wait_for("text:Baka").unwrap();
-    app.wait_for("text:2").unwrap();
-
-    // Regular conversations and their nested waiting child remain unaffected.
-    app.wait_for("role:button[Open conversation Main task]")
-        .unwrap();
-    app.wait_for("role:button[Open conversation Waiting subagent · Waiting for you]")
-        .unwrap();
-
-    // Baka worker sub-sessions and overflow rows must NOT render under sidebar Baka.
-    for title in [
-        "Review #8702",
-        "Approve #8703",
-        "Worker three",
-        "Worker six",
-    ] {
-        assert!(
-            !app.screen().shows(title),
-            "sidebar must not render Baka worker row {title:?}; texts={:?}",
-            app.screen().texts()
-        );
-    }
-    assert!(
-        !app.screen()
-            .texts()
-            .iter()
-            .any(|text| text.contains("more")),
-        "sidebar must not render a Baka worker overflow row; texts={:?}",
-        app.screen().texts()
+        (pinned_x - chats_x).abs() <= 0.5,
+        "Pinned ({pinned_x}) and Chats ({chats_x}) labels should align"
     );
 }
 

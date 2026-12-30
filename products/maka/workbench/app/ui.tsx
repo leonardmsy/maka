@@ -18,7 +18,7 @@
  */
 
 import { tr, isRtlLayout } from './locale';
-import { Overlay, Text, View } from 'nsh';
+import { context, Overlay, Text, View } from 'nsh';
 import type { JSX, OverlayProps, TextStyle, ViewRef, ViewStyle } from 'nsh';
 import { Button as BaseButton, Menu, MenuItem, Presence, Tab, Tabs, Tooltip } from 'nsh/base';
 import {
@@ -37,6 +37,9 @@ import {
   untracked,
   windowSize,
 } from 'nsh';
+import type { ScopedSessionRef } from './scopedRoots';
+import { BakaComputer, BakaTaskActions, BakaMemberStrip } from './BakaTaskHeader';
+import type { BakaWorkbench } from './bakaWorkbench';
 import { Icon } from './Icon';
 import { CONTROL_RADIUS } from './sideCardLayout';
 import {
@@ -190,6 +193,8 @@ const darkLook = (look: Look | null) => {
 };
 /** Whether the interface is dark. */
 export const isDark = () => darkLook(appearance.look());
+export const insetPanelShadow = () =>
+  isDark() ? 'inset 0 1px 0 #ffffff0d, 0 2px 8px #00000038' : '0 1px 2px #0c121c0e';
 /** Categorical series colors: the accent, then teal, violet, amber, rose and slate at one
  * lightness per appearance, each >= 3:1 on a card. Status colors stay for status. */
 export const chartColors = () => [
@@ -425,6 +430,12 @@ export const motion = {
 } as const;
 
 const EASE_TW = 'ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none';
+
+export const readingMotion = {
+  class: `transition-[opacity,transform] duration-${motion.overlayEnter} ${EASE_TW}`,
+  startingClass: 'opacity-0 -translate-y-[4px]',
+  endingClass: `opacity-0 duration-${motion.overlayExit}`,
+};
 
 export type DropdownPlacement = 'bottom' | 'top' | 'left' | 'right';
 export type DropdownAlign = 'start' | 'center' | 'end';
@@ -1123,18 +1134,14 @@ export const composerTrayStyle = (corner: number, hasShelf = true) =>
         padding: COMPOSER_TRAY_INSET - lineWidth(),
         ...sheetElevation(),
       };
-/** The composer's field. A focused composer darkens its ring (`line`) rather than drawing the accent:
- * pass `focused`. Standalone renders a full border + elevation (`lineSoft` at rest, `line` on focus);
- * inside a tray, heavy-border/high-contrast looks let the tray's line frame the field at rest while
- * focus still draws `line`. */
 export const composerFieldStyle = (focused = false, standalone = false) => ({
   backgroundColor: C.sheet,
   ...(lineWidth() > 1 || highContrast()
     ? {
         borderWidth: standalone ? lineWidth() : 1,
-        borderColor: focused ? C.line : standalone ? C.lineSoft : 'transparent',
+        borderColor: focused ? focusRingColor() : standalone ? C.lineSoft : 'transparent',
       }
-    : { borderWidth: lineWidth(), borderColor: focused ? C.line : C.lineSoft }),
+    : { borderWidth: lineWidth(), borderColor: focused ? focusRingColor() : C.lineSoft }),
   ...(standalone
     ? sheetElevation()
     : (() => {
@@ -2194,6 +2201,105 @@ export function ViewSegment(props: {
   );
 }
 
+export function PanelToggle(props: {
+  testID: string;
+  open: boolean;
+  toggle(): void;
+  filesOpener?(node: ViewRef): void;
+  size: number;
+  label: string;
+  hint?: string;
+  dot?: boolean;
+}) {
+  return (
+    <Button
+      class="group/stage-toggle"
+      ref={(node) => props.filesOpener?.(node)}
+      testID={props.testID}
+      expanded={props.open}
+      accessibilityLabel={props.label}
+      tooltip={textTooltip(() => props.hint ?? props.label, 'bottom')}
+      selected={props.open}
+      onPress={props.toggle}
+      style={{
+        ...controlStyle(),
+        width: props.size,
+        height: props.size,
+        minHeight: props.size,
+        flexShrink: 0,
+        paddingHorizontal: 0,
+        paddingVertical: 0,
+        alignItems: 'center',
+        borderRadius: radius(CONTROL_RADIUS),
+        backgroundColor: props.open ? C.card : 'transparent',
+        ...(props.open ? { borderWidth: lineWidth(), borderColor: C.lineSoft } : {}),
+      }}
+      hoverStyle={props.open ? { backgroundColor: layered(C.card, 'hover') } : quietHoverStyle()}
+      activeStyle={props.open ? { backgroundColor: layered(C.card, 'press') } : quietActiveStyle()}
+    >
+      <View
+        accessibilityElementsHidden
+        style={[
+          { width: 18, height: 18, transform: isRtlLayout() ? [{ scaleX: -1 }] : [] },
+          { pointerEvents: 'none' },
+        ]}
+      >
+        <View class="group-hover/stage-toggle:opacity-0">
+          <Icon
+            name="panelRight"
+            size={18}
+            color={props.open ? C.text : C.muted}
+            filled={props.open}
+          />
+        </View>
+        <View
+          class="opacity-0 group-hover/stage-toggle:opacity-100"
+          style={{ position: 'absolute', left: 0, top: 0 }}
+        >
+          <Icon
+            name={props.open ? 'panelRightClose' : 'panelRightOpen'}
+            size={18}
+            color={props.open ? C.text : C.muted}
+            filled={props.open}
+          />
+        </View>
+      </View>
+      <If when={props.dot}>
+        <View
+          testID="baka-panel-dot"
+          style={{
+            position: 'absolute',
+            end: 3,
+            top: 3,
+            width: 6,
+            height: 6,
+            borderRadius: 3,
+            backgroundColor: C.accent,
+            pointerEvents: 'none',
+          }}
+        />
+      </If>
+    </Button>
+  );
+}
+
+// The main pane and the conversation plugin are compiled as separate UI bundles.
+type BakaNavigation = {
+  board(): JSX.Element;
+  ownsDiscovery(): boolean;
+  work: BakaWorkbench;
+  canOpenBeside(ref: ScopedSessionRef): boolean;
+  needsYou(): boolean;
+  showSidebar(): void;
+};
+const bakaNavigationKey = Symbol.for('maka.workbench.bakaNavigation');
+const sharedNavigation = globalThis as {
+  [bakaNavigationKey]?: ReturnType<typeof context<BakaNavigation | null>>;
+};
+export const useBakaNavigation = (sharedNavigation[bakaNavigationKey] ??=
+  context<BakaNavigation | null>(null));
+export const BakaNavigationProvider = useBakaNavigation.Provider;
+
 /**
  * A pane's header. On the desktop it is the content panel's first row, 32
  * points high, so with the panel's top inset its center line is the window
@@ -2203,12 +2309,15 @@ export function Header(props: {
   title: string;
   /** Replaces the plain title text when a conversation shows a breadcrumb switcher. */
   titleSlot?: JSX.Element;
+  backToChat?(): void;
   subtitle?: string;
   workspace?: string;
   /** The command palette, which the terminal's header opens; the desktop's is in the menu bar. */
   commands(): void;
   browser: BrowserHeader;
   files?(): void;
+  toggleFiles?(): void;
+  filesOpen?: boolean;
   filesOpener?(node: ViewRef): void;
   changes?(): void;
   role?: { name: string; open(): void };
@@ -2222,6 +2331,13 @@ export function Header(props: {
   /** Extra MenuItem entries folded into the narrow-viewport overflow menu. */
   overflowItems?: JSX.Element;
 }) {
+  const bakaNavigation = useBakaNavigation();
+  const work = bakaNavigation?.work;
+  const taskView = () => !props.browser.close && work?.active();
+  const task = computed(() => {
+    const ref = work?.selected();
+    return ref && taskView() ? work!.itemFor(ref) : undefined;
+  });
   const desktop = platform.idiom !== 'terminal';
   const narrow = signal(false);
   const toolsWidth = signal(0);
@@ -2260,7 +2376,7 @@ export function Header(props: {
     );
   };
   const toggle = () => !desktop && headerShowsSidebarToggle(props.browser);
-  return (
+  const bar = (
     <View
       onLayout={({ bounds }) => narrow.set(desktop && bounds.size.width < 640)}
       accessibilityElementsHidden={props.browser.hidden}
@@ -2310,8 +2426,41 @@ export function Header(props: {
           <Icon name="command" color={C.secondary} />
         </Button>
       </If>
+      <If when={desktop && props.backToChat}>
+        <Button
+          accessibilityLabel={tr('Back to chat')}
+          onPress={() => props.backToChat!()}
+          style={{ ...headerControlStyle(), flexDirection: 'row', gap: 4, alignItems: 'center' }}
+        >
+          <Icon name="back" size={16} color={C.secondary} />
+          <Text style={{ ...captionTextStyle, color: C.text }}>{tr('Back to chat')}</Text>
+        </Button>
+      </If>
       <If
-        when={Boolean(props.titleSlot)}
+        when={desktop && !props.backToChat && taskView() && (work!.selected() === null || task())}
+      >
+        <Button
+          accessibilityLabel={tr('Back to Baka')}
+          tooltip={textTooltip(() => tr('Back to Baka'), 'bottom')}
+          disabled={!work!.online(work!.managerRootId())}
+          onPress={() => work!.openBaka()}
+          style={{
+            ...iconStyle(),
+            width: 'auto',
+            flexDirection: 'row',
+            paddingHorizontal: 6,
+            gap: 4,
+          }}
+          focusStyle={quietFocusStyle()}
+          hoverStyle={quietHoverStyle()}
+          activeStyle={quietActiveStyle()}
+        >
+          <Icon name="back" size={16} color={C.secondary} />
+          <Text style={{ ...captionTextStyle, color: C.secondary }}>{tr('Baka')}</Text>
+        </Button>
+      </If>
+      <If
+        when={!task() && Boolean(props.titleSlot)}
         else={
           <Text
             style={[
@@ -2323,7 +2472,8 @@ export function Header(props: {
               { numberOfLines: 1, textOverflow: 'ellipsis' },
             ]}
           >
-            {props.title}
+            {task()?.title ??
+              (taskView() && work!.selected() === null ? tr('New task') : props.title)}
           </Text>
         }
       >
@@ -2349,10 +2499,11 @@ export function Header(props: {
         <Button
           accessibilityLabel={tr('Browse workspace files')}
           tooltip={textTooltip(() => props.workspace || tr('Browse workspace files'), 'bottom')}
+          selected={Boolean(props.filesOpen)}
           ref={(node) => {
             if (!props.stage || props.browser.close) props.filesOpener?.(node);
           }}
-          onPress={props.files}
+          onPress={props.toggleFiles ?? props.files}
           style={{
             ...headerControlStyle(),
             ...(desktop
@@ -2361,10 +2512,12 @@ export function Header(props: {
                   height: 24,
                   paddingHorizontal: 7,
                   borderRadius: radius(8),
-                  backgroundColor: 'transparent',
+                  backgroundColor: props.filesOpen ? stateLayer('selected') : 'transparent',
                   borderWidth: 0,
                 }
-              : {}),
+              : props.filesOpen
+                ? { backgroundColor: stateLayer('selected') }
+                : {}),
             flexDirection: 'row',
             alignItems: 'center',
             gap: desktop ? 5 : 8,
@@ -2374,18 +2527,24 @@ export function Header(props: {
             flexShrink: desktop ? 2 : 1,
           }}
           hoverStyle={
-            desktop ? { backgroundColor: stateLayer('hover') } : { backgroundColor: C.surface }
+            desktop
+              ? { backgroundColor: props.filesOpen ? stateLayer('selected') : stateLayer('hover') }
+              : { backgroundColor: C.surface }
           }
           activeStyle={desktop ? { backgroundColor: stateLayer('press') } : quietActiveStyle()}
           focusStyle={desktop ? quietFocusStyle() : { backgroundColor: C.raised }}
         >
-          <Icon name="folder" color={desktop ? C.muted : C.secondary} size={desktop ? 13 : 16} />
+          <Icon
+            name="folder"
+            color={props.filesOpen ? C.text : desktop ? C.muted : C.secondary}
+            size={desktop ? 13 : 16}
+          />
           <Text
             style={[
               {
                 fontSize: desktop ? fontSizes.small : fontSizes.secondary,
                 lineHeight: 16,
-                color: C.secondary,
+                color: props.filesOpen ? C.text : C.secondary,
                 minWidth: 0,
                 flexShrink: 1,
               },
@@ -2434,7 +2593,14 @@ export function Header(props: {
       <If when={desktop && !narrow()}>
         <View style={{ flex: 1 }} />
       </If>
-      <If when={Boolean(props.actions)}>
+      <If when={desktop && !props.browser.close}>{bakaNavigation?.board()}</If>
+      <If when={taskView() && work!.draftRootId()}>
+        <BakaComputer work={work!} rootId={work!.draftRootId()!} />
+      </If>
+      <If when={task()}>
+        <BakaTaskActions work={work!} item={() => task()!} />
+      </If>
+      <If when={!task() && Boolean(props.actions)}>
         <View style={{ minWidth: 0, flexShrink: 1, overflow: 'hidden' }}>{props.actions}</View>
       </If>
       {/* Newly mounted controls start at their final frame in NSH. Anchor them to the moving toggle. */}
@@ -2547,59 +2713,15 @@ export function Header(props: {
         </View>
       </View>
       <If when={desktop && props.stage !== undefined && !props.browser.close}>
-        <Button
-          class="group/stage-toggle"
-          ref={(node) => props.filesOpener?.(node)}
+        <PanelToggle
           testID="stage-toggle"
-          expanded={props.stage!.open}
-          accessibilityLabel={tr('Toggle workspace pane')}
-          tooltip={textTooltip(
-            () => shortcut(tr('Toggle workspace pane'), stageShortcut),
-            'bottom',
-          )}
-          selected={props.stage!.open}
-          onPress={props.stage!.toggle}
-          style={{
-            ...iconStyle(Math.min(sidebarToggleSize(), PANEL_HEADER_HEIGHT)),
-            borderRadius: radius(CONTROL_RADIUS),
-            backgroundColor: props.stage!.open ? C.card : 'transparent',
-            ...(props.stage!.open ? { borderWidth: lineWidth(), borderColor: C.lineSoft } : {}),
-          }}
-          hoverStyle={
-            props.stage!.open ? { backgroundColor: layered(C.card, 'hover') } : quietHoverStyle()
-          }
-          activeStyle={
-            props.stage!.open ? { backgroundColor: layered(C.card, 'press') } : quietActiveStyle()
-          }
-        >
-          <View
-            accessibilityElementsHidden
-            style={[
-              { width: 18, height: 18, transform: isRtlLayout() ? [{ scaleX: -1 }] : [] },
-              { pointerEvents: 'none' },
-            ]}
-          >
-            <View class="group-hover/stage-toggle:opacity-0">
-              <Icon
-                name="panelRight"
-                size={18}
-                color={props.stage!.open ? C.text : C.muted}
-                filled={props.stage!.open}
-              />
-            </View>
-            <View
-              class="opacity-0 group-hover/stage-toggle:opacity-100"
-              style={{ position: 'absolute', left: 0, top: 0 }}
-            >
-              <Icon
-                name={props.stage!.open ? 'panelRightClose' : 'panelRightOpen'}
-                size={18}
-                color={props.stage!.open ? C.text : C.muted}
-                filled={props.stage!.open}
-              />
-            </View>
-          </View>
-        </Button>
+          open={props.stage!.open}
+          toggle={props.stage!.toggle}
+          filesOpener={props.filesOpener}
+          size={Math.min(sidebarToggleSize(), PANEL_HEADER_HEIGHT)}
+          label={tr('Toggle workspace pane')}
+          hint={shortcut(tr('Toggle workspace pane'), stageShortcut)}
+        />
       </If>
       <If when={props.browser.close}>
         <Button
@@ -2615,5 +2737,13 @@ export function Header(props: {
         </Button>
       </If>
     </View>
+  );
+  return (
+    <>
+      {bar}
+      <If when={task()}>
+        <BakaMemberStrip work={work!} item={() => task()!} />
+      </If>
+    </>
   );
 }
