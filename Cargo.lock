@@ -8829,6 +8829,7 @@ dependencies = [
  "maka-plugin-core",
  "maka-provider-protocol",
  "maka-sandbox",
+ "regex",
  "serde",
  "serde_json",
  "sha2",
