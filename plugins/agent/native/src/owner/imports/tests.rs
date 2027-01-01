@@ -956,14 +956,23 @@ impl maka_event_log::connection::Query for SharedImportSources {
 
 #[tokio::test]
 async fn harness_registration_keeps_existing_sources_readable_by_older_hosts() {
+    keeps_existing_sources_readable_by_older_hosts("deepseek_harness").await;
+}
+
+#[tokio::test]
+async fn maka02_registration_keeps_existing_sources_readable_by_older_hosts() {
+    keeps_existing_sources_readable_by_older_hosts("maka02").await;
+}
+
+async fn keeps_existing_sources_readable_by_older_hosts(kind: &str) {
     let fixture = ImportFixture::open().await;
     let (_, revision) = fixture.register_codex_source().await;
     let original = fixture.query(json!({"kind":"sources"})).await;
-    let root = fixture.source_root.join(".dsh");
+    let root = fixture.source_root.join(kind);
     std::fs::create_dir_all(&root).unwrap();
     let save = json!({
-        "kind": "save_source", "revision": revision, "id": null, "name": "DeepSeek Harness",
-        "location": {"kind": "deepseek_harness", "path": root.to_string_lossy()}
+        "kind": "save_source", "revision": revision, "id": null, "name": kind,
+        "location": {"kind": kind, "path": root.to_string_lossy()}
     });
     let added = fixture.mutate("import", save.clone()).await;
     assert_eq!(added["sources"].as_array().unwrap().len(), 2);
@@ -1171,6 +1180,77 @@ async fn deepseek_harness_previews_and_copies_the_visible_conversation() {
             ]
         }
     );
+    fixture.shutdown().await;
+}
+
+#[tokio::test]
+async fn maka02_copies_a_chat_with_its_image() {
+    let fixture = ImportFixture::open().await;
+    let root = fixture.source_root.join("maka");
+    std::fs::create_dir_all(root.join("context-offload-values")).unwrap();
+    std::fs::write(root.join("context-offload-values/shot"), b"shot").unwrap();
+    for (database, statements) in [
+        (
+            "context-offload.sqlite",
+            "CREATE TABLE context_blobs(blob_id,storage_kind,payload);
+             CREATE TABLE context_refs(ref_id,session_id,blob_id);
+             INSERT INTO context_blobs VALUES(1,'managed_file',CAST('shot' AS BLOB));
+             INSERT INTO context_refs VALUES('shot','chat',1);",
+        ),
+        (
+            "runtime.sqlite",
+            r#"CREATE TABLE session_metadata(
+                 session_id,name,created_at,last_message_at,is_archived,revision_root_session_id,
+                 subagent_parent_session_id,payload_json);
+             CREATE TABLE artifact_records(artifact_id,session_id,relative_path,record_json);
+             CREATE TABLE session_messages(session_id,sequence,record_json);
+             INSERT INTO session_metadata VALUES('chat','Look',0,2,0,NULL,NULL,'{}');
+             INSERT INTO session_messages VALUES
+                 ('chat',0,'{"id":"0","ts":0,"turnId":"t","type":"user","text":"Look"}'),
+                 ('chat',1,'{"id":"1","ts":1,"turnId":"t","type":"tool_call","toolName":"Read","args":{}}'),
+                 ('chat',2,'{"id":"2","ts":2,"turnId":"t","type":"tool_result","toolUseId":"1","isError":false,
+                   "content":{"kind":"image","mimeType":"image/png","ref":{"kind":"session_context","refId":"shot"}}}');"#,
+        ),
+    ] {
+        let database = rusqlite::Connection::open(root.join(database)).unwrap();
+        database.execute_batch(statements).unwrap();
+    }
+    let saved = fixture
+        .mutate(
+            "import",
+            json!({
+                "kind": "save_source", "revision": 0, "id": null, "name": "Maka 0.2",
+                "location": {"kind": "maka02", "path": root.to_string_lossy()}
+            }),
+        )
+        .await;
+    let id = saved["sources"][0]["id"].as_str().unwrap();
+    let revision = saved["revision"].as_u64().unwrap();
+    let catalog = fixture
+        .query(json!({
+            "kind": "catalog", "source": {"id": id, "revision": revision},
+            "query": {"text": "", "cwd": null, "includeArchived": false, "cursor": null}
+        }))
+        .await;
+    let path = entry_by_id(&catalog, "chat")["path"].as_str().unwrap();
+    let (copied, _) = fixture
+        .copy_entry(id, revision, "chat", path, "Imported")
+        .await;
+    let (owner, request) = fixture
+        .data
+        .query(AdoptedImport(copied.clone()))
+        .await
+        .unwrap();
+    let (_, snapshot) = fixture
+        .state
+        .session_history(owner, copied)
+        .captured_imported(request.id, CancellationToken::new())
+        .await
+        .unwrap()
+        .unwrap();
+    let model = snapshot.model_messages(None, 20).await.unwrap();
+    let images: Vec<_> = model.items.iter().map(|(_, m)| m.media.len()).collect();
+    assert_eq!(images, [0, 0, 1]);
     fixture.shutdown().await;
 }
 
