@@ -17,7 +17,7 @@
  * under the License.
  */
 
-//! The SQL file holds a chat that the old app wrote itself.
+//! The SQL files hold chats that the old apps wrote themselves.
 use super::{DatabaseSource, Records, owner};
 use maka_agent_facts::model::{ModelPart, TextKind, ToolInput};
 use maka_capabilities::filesystem::{ReadRoot, database};
@@ -29,7 +29,9 @@ use serde_json::{Value, json};
 use std::path::PathBuf;
 
 const V0_1: &str = include_str!("maka02/0.1.11.sql");
+const V0_2: &str = include_str!("maka02/0.2.2.sql");
 const CHAT_OF_0_1: &str = "a412a4a6-c946-4a42-ae06-ba654b95d822";
+const CHAT_OF_0_2: &str = "26464e76-acca-4c24-9925-8ec3ff87dcc1";
 
 struct OldFolder {
     _directory: tempfile::TempDir,
@@ -72,7 +74,7 @@ impl OldFolder {
     fn rewrite(&self, table: &str, cells: &str, rows: Value) {
         self.execute(&format!("DELETE FROM {table}"));
         for (n, fields) in (1..).zip(rows.as_array().unwrap()) {
-            let mut row = json!({"id": n.to_string(), "ts": n, "turnId": "t"});
+            let mut row = json!({"id": n.to_string(), "ts": n, "turnId": "t", "runId": "r"});
             let fields = fields.as_object().unwrap().clone();
             row.as_object_mut().unwrap().extend(fields);
             let cells = cells
@@ -120,10 +122,11 @@ fn line(part: &ExactPart) -> String {
     match part {
         ExactPart::Input { content, .. } => format!("asks: {}", content.text),
         ExactPart::Model {
-            part: ModelPart::Text {
+            part: part @ ModelPart::Text {
                 text, text_kind, ..
             },
         } => match text_kind {
+            TextKind::Text if part.is_display_only() => format!("only shows: {text}"),
             TextKind::Text => format!("says: {text}"),
             TextKind::Thinking => format!("thinks: {text}"),
         },
@@ -164,13 +167,15 @@ fn shown(content: &ExactContent) -> String {
 #[tokio::test]
 async fn reads_a_chat_of_0_1_in_every_layout_it_was_stored_in() {
     let old = OldFolder::new(V0_1);
-    let without_chunks = "ALTER TABLE session_message_chunks RENAME TO chunks";
+    let opened_by_0_2 = "";
+    let without_chunks = "DROP TABLE runtime_legacy_invocation_openings
+ALTER TABLE session_message_chunks RENAME TO chunks";
     let with_chunks = "ALTER TABLE chunks RENAME TO session_message_chunks
 INSERT INTO session_message_payloads SELECT session_id,0,65537,'3e3033d78dae2be35073c961969a2f803d003f048784027b0ff51fa80cce704d' FROM session_messages WHERE sequence=0
 INSERT INTO session_message_chunks SELECT session_id,0,0,CAST(substr(record_json,1,99) AS BLOB),printf('%064d',0) FROM session_messages WHERE sequence=0
 INSERT INTO session_message_chunks SELECT session_id,0,1,CAST(substr(record_json,100) AS BLOB),printf('%064d',0) FROM session_messages WHERE sequence=0
 UPDATE session_messages SET record_json='{\"$maka\":\"session-message-chunks-v1\"}' WHERE sequence=0";
-    for layout in [without_chunks, with_chunks] {
+    for layout in [opened_by_0_2, without_chunks, with_chunks] {
         old.execute(layout);
         assert_eq!(
             old.read(CHAT_OF_0_1).await.unwrap(),
@@ -201,6 +206,7 @@ UPDATE session_messages SET record_json='{\"$maka\":\"session-message-chunks-v1\
 #[tokio::test]
 async fn says_how_each_stored_call_ended() {
     let old = OldFolder::new(V0_1);
+    old.execute("DROP TABLE runtime_legacy_invocation_openings");
     let call = json!({"type": "tool_call", "id": "same", "toolName": "Bash", "args": {}});
     let result = |is_error: bool, text: &str| {
         json!({"type": "tool_result", "toolUseId": "same", "isError": is_error,
@@ -234,6 +240,73 @@ async fn says_how_each_stored_call_ended() {
             "0 maka02_0_2_0 failed: TOOL_OUTCOME_UNKNOWN: The session was interrupted. The tool may have run, but its result was not recorded.",
             "0 says: Written late",
             "0 asks: Stop",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn reads_a_chat_of_0_2() {
+    let old = OldFolder::new(V0_2);
+    assert_eq!(
+        old.read(CHAT_OF_0_2).await.unwrap(),
+        [
+            "Fix the parser please in /work",
+            "0 asks: Fix the parser please",
+            "0 thinks: The user wants the parser fixed. Look first.",
+            "0 says: I will read the parser.",
+            r#"0 calls maka02_0_0_0: Read {"path":"/work/parser.py"}"#,
+            r#"0 calls maka02_0_0_1: Read {"path":"/work/red.png"}"#,
+            r#"0 maka02_0_0_0 returned: {"content":"def parse(x):\n    return x\n","next":null,"offset":0,"returnedLines":3,"totalLines":3}"#,
+            "0 maka02_0_0_1 returned: [image]",
+            "0 thinks: Now run it.",
+            r#"0 calls maka02_0_1_0: Bash {"command":"echo hello; ls"}"#,
+            "0 maka02_0_1_0 returned: hello\nparser.py\nred.png\n",
+            "0 says: The parser is fine.\n\nIt returns its input.",
+            "1 asks: And a second question",
+            "1 says: Second answer.",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn says_whether_an_unfinished_call_had_started() {
+    let old = OldFolder::new(V0_2);
+    let called = |id: &str| {
+        json!({"role": "model", "refs": {"stepId": "s"},
+               "content": {"kind": "function_call", "id": id, "name": "Bash", "args": {}}})
+    };
+    old.rewrite(
+        "runtime_events",
+        "$n,session_id,'','','',$n,'',$row,0",
+        json!([
+            {"role": "system", "actions": {"runtimeProtocol": {"toolBoundary": "t1"}},
+             "content": {"kind": "invocation_opened", "source": {"kind": "fresh"}, "lineage": {}}},
+            called("a"),
+            called("b"),
+            {"role": "system", "actions": {"toolDispatch": {"providerToolCallId": "b"}}},
+            {"role": "model", "modelVisibility": "hidden",
+             "content": {"kind": "text", "text": "Both"}},
+            {"role": "model", "content": {"kind": "text", "text": "Both ran"}},
+            {"role": "system", "runId": "subagent", "content": {
+                "kind": "invocation_opened", "source": {"kind": "fresh"},
+                "lineage": {"parentRunId": "r"},
+            }},
+            {"role": "model", "runId": "subagent",
+             "content": {"kind": "text", "text": "Not for the main chat"}},
+        ]),
+    );
+    old.execute(
+        "INSERT INTO runtime_session_event_ordinals SELECT session_id,rowid,event_id FROM runtime_events",
+    );
+    assert_eq!(
+        old.read(CHAT_OF_0_2).await.unwrap()[1..],
+        [
+            "0 calls maka02_0_0_0: Bash {}",
+            "0 calls maka02_0_0_1: Bash {}",
+            "0 maka02_0_0_0 failed: TOOL_NOT_STARTED: The session was interrupted before the tool started.",
+            "0 maka02_0_0_1 failed: TOOL_OUTCOME_UNKNOWN: The session was interrupted. The tool may have run, but its result was not recorded.",
+            "0 only shows: Both\n\n[Response stream ended before completion]",
+            "0 says: Both ran",
         ]
     );
 }
